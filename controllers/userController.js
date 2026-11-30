@@ -446,7 +446,7 @@ exports.submitRoleApplication = async (req, res) => {
                 await Notification.insertMany(
                     admins.map((admin) => ({
                         user: admin._id,
-                        title: "New Volunteer Application",
+                        title: "New volunteer application",
                         message: `${user.name || user.username || "A user"} applied to become a volunteer.`,
                         type: "role_application",
                     }))
@@ -564,15 +564,15 @@ exports.reviewRoleApplication = async (req, res) => {
                 user: user._id,
                 title:
                     decision === "approved"
-                        ? "Role Application Approved"
-                        : "Role Application Rejected",
+                        ? "Role application approved"
+                        : "Role application not approved",
                 message:
                     decision === "approved"
                         ? `Your application to become a ${applicationRole} has been approved. Please log out and log in again to open your ${applicationRole} dashboard.`
                         : `Your application to become a ${applicationRole} was rejected. Reason: ${String(
                               rejectionReason
                           ).trim()}`,
-                type: "application_update",
+                type: "role_application",
             });
         } catch (notifyError) {
             console.error("Role application notification error:", notifyError.message);

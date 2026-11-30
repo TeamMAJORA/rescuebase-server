@@ -178,7 +178,7 @@ exports.submitApplication = async (req, res) => {
 
     await Notification.create({
         user: application.applicantUserId,
-        title: "Adoption Application Submitted",
+        title: "Application submitted",
         message:
             `Your adoption application for ${application.petName} has been submitted and is pending review.`,
         type: "application_update",
@@ -517,7 +517,7 @@ exports.updateApplicationStatus = async (req, res) => {
             try {
                 await Notification.create({
                     user: other.applicantUserId,
-                    title: "Adoption Application Update",
+                    title: "Application closed",
                     message:
                         `Your application for ${other.petName} was closed ` +
                         "because another application was approved.",
@@ -594,38 +594,44 @@ exports.updateApplicationStatus = async (req, res) => {
         }
     }
 
+    let notificationTitle;
     let notificationMessage;
 
     switch (status) {
         case "interview_scheduled":
+            notificationTitle = "Interview scheduled";
             notificationMessage =
-                `Your interview for ${application.petName} is scheduled for ` +
-                `${formatShelterDate(application.interviewSchedule)}, ${formatShelterTime(application.interviewSchedule)}.`;
+                `Your interview for ${application.petName} is on ` +
+                `${formatShelterDate(application.interviewSchedule)}, ${formatShelterTime(application.interviewSchedule)}. ` +
+                "The shelter will contact you about the details.";
             break;
 
         case "interview_completed":
+            notificationTitle = "Interview done";
             notificationMessage =
-                `Your interview for ${application.petName} has been completed. ` +
-                "The final decision is pending.";
+                `Your interview for ${application.petName} is done. ` +
+                "The shelter will send its decision soon.";
             break;
 
         case "approved":
+            notificationTitle = "Application approved";
             notificationMessage =
-                `Your adoption application for ${application.petName} ` +
-                "has been approved.";
+                `Your adoption application for ${application.petName} was approved. ` +
+                "The shelter will contact you to arrange pickup.";
             break;
 
         case "rejected":
+            notificationTitle = "Application not approved";
             notificationMessage =
                 `Your adoption application for ${application.petName} ` +
-                `was rejected. Reason: ${reviewNotes}`;
+                `was not approved. Reason: ${reviewNotes}`;
             break;
     }
 
     try {
         await Notification.create({
             user: application.applicantUserId,
-            title: "Adoption Application Update",
+            title: notificationTitle,
             message: notificationMessage,
             type: "application_update",
         });
@@ -748,7 +754,7 @@ exports.withdrawApplication = async (req, res) => {
     });
 
     await notifyApplicationReviewers(
-        "Adoption Application Withdrawn",
+        "Application withdrawn",
         `${application.fullName} withdrew their application for ${application.petName}.`
     );
 

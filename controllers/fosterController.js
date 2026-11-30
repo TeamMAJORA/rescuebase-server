@@ -184,7 +184,7 @@ exports.createApplication = async (req, res) => {
 
     // Let admins and staff know a new application is waiting (in-app + email)
     await notifyShelterStaff(
-        "New Foster Application",
+        "New foster application",
         `${application.applicantName} applied to become a foster caregiver.`
     );
 
@@ -419,8 +419,8 @@ exports.reviewApplication = async (req, res) => {
         await createFosterNotification(
             application.applicantEmail,
             application.status === "approved"
-                ? "Application Approved"
-                : "Application Rejected",
+                ? "Foster application approved"
+                : "Foster application not approved",
             application.status === "approved"
                 ? "Congratulations! Your foster application has been approved. Please log out and log in again to open your Foster Dashboard."
                 : `Unfortunately, your foster application was not approved. Reason: ${application.rejectionReason}`,
@@ -983,14 +983,14 @@ exports.createAssignment = async (req, res) => {
     await sendEmailSafely(
         sendFosterUpdateEmail,
         assignment.fosterEmail,
-        "New Foster Assignment.",
+        "New foster assignment",
         `You have been assigned to foster ${assignment.petName}. Please log in to RescueBase to view the care instructions and assignment details.`
     );
 
     await createFosterNotification(
         assignment.fosterEmail,
-        "New Foster Assignment",
-        `You have been assigned to foster ${assignment.petName}. Please log in to RescueBase to review your assignment.`
+        "New foster assignment",
+        `You have been assigned to foster ${assignment.petName}. Open My Foster Pet to see the details.`
     );
 
     return res.status(201).json({
@@ -1537,13 +1537,13 @@ exports.acceptBehaviorEvaluation = async (req, res) => {
     await sendEmailSafely(
         sendFosterUpdateEmail,
         assignment.fosterEmail,
-        "Behavioral Evaluation Accepted",
+        "Behavior evaluation accepted",
         `Your behavioral evaluation for ${assignment.petName} has been reviewed and accepted. Thank you! Your foster care continues until the planned end date.`
     );
 
     await createFosterNotification(
         assignment.fosterEmail,
-        "Behavioral Evaluation Accepted",
+        "Behavior evaluation accepted",
         `Your behavioral evaluation for ${assignment.petName} has been reviewed and accepted. Your foster care continues until the planned end date.`
     );
 
@@ -1614,13 +1614,13 @@ exports.returnBehaviorEvaluation = async (req, res) => {
     await sendEmailSafely(
         sendFosterUpdateEmail,
         assignment.fosterEmail,
-        "Behavior Evaluation Needs Changes",
+        "Behavior evaluation needs changes",
         `Your behavioral evaluation for ${assignment.petName} was sent back for revision. Reason: ${reason}`
     );
 
     await createFosterNotification(
         assignment.fosterEmail,
-        "Behavior Evaluation Needs Changes",
+        "Behavior evaluation needs changes",
         `Your behavioral evaluation for ${assignment.petName} was sent back. Reason: ${reason}`
     );
 
@@ -1739,7 +1739,7 @@ exports.completeAssignment = async (req, res) => {
 
     await notifyFoster(
         assignment.fosterEmail,
-        "Foster Assignment Completed",
+        "Foster assignment completed",
         `Your foster assignment for ${assignment.petName} has been completed. Thank you for caring for ${assignment.petName}!`
     );
 
@@ -1920,7 +1920,7 @@ exports.updateAssignment = async (req, res) => {
     await sendEmailSafely(
         sendFosterUpdateEmail,
         assignment.fosterEmail,
-        "Foster Assignment Updated",
+        "Foster assignment updated",
         `Your foster assignment for ${assignment.petName} has been updated. Please log in to RescueBase to view the latest details.`
     );
 
@@ -2025,7 +2025,7 @@ exports.deleteAssignment = async (req, res) => {
 
     await notifyFoster(
         assignment.fosterEmail,
-        "Assignment Cancelled",
+        "Assignment cancelled",
         `Your foster assignment for ${assignment.petName} has been cancelled by the shelter.`
     );
 
@@ -2519,7 +2519,7 @@ exports.submitMedicalRequest = async (req, res) => {
     const isUrgentMedicalRequest = urgency === "High" || urgency === "Emergency";
     await notifyShelterStaff(
         isUrgentMedicalRequest ? `URGENT: Medical help for ${assignment.petName}` : `Medical help for ${assignment.petName}`,
-        `${assignment.fosterName} asked for medical help (${urgency}): ${issue}. See it in Foster Care.`,
+        `${assignment.fosterName} asked for medical help (${urgency}): ${String(issue).replace(/[.\s]+$/, "")}. See it in Foster Care.`,
         { alsoEmail: isUrgentMedicalRequest, relatedId: assignment._id }
     );
 

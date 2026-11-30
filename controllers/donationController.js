@@ -54,8 +54,8 @@ const MAX_DONATION_AMOUNT = 100000;
 const MAX_DONATION_QUANTITY = 1000;
 
 
-// Donor's account, found by the donation's email. Never throws.
-async function notifyDonorNotReceived(donation) {
+// Tells the donor (found by the donation's email) that staff received it or not. Never throws.
+async function notifyDonorOfDecision(donation, wasReceived) {
     try {
         const email = String(donation.donorEmail || donation.createdByEmail || "").trim().toLowerCase();
         const donor = email ? await User.findOne({ email }).select("_id role") : null;
@@ -68,12 +68,14 @@ async function notifyDonorNotReceived(donation) {
 
         await Notification.create({
             user: donor._id,
-            title: "Donation Not Received",
-            message: `${what} was marked as not received. Reason: ${donation.notReceivedReason}`,
+            title: wasReceived ? "Donation received" : "Donation not received",
+            message: wasReceived
+                ? `${what} was received by the shelter. Thank you!`
+                : `${what} was marked as not received. Reason: ${donation.notReceivedReason}`,
             type: "donation_update",
         });
     } catch (error) {
-        console.error("Donation not-received notification failed:", error);
+        console.error("Donation decision notification failed:", error);
     }
 }
 
@@ -275,9 +277,9 @@ exports.createDonation = async (req, res) => {
 
     await Notification.create({
         user: creatorId,
-        title: "Thank You for Your Donation!",
+        title: "Thank you for your donation!",
         message:
-            "Thank you for supporting RescueBase. Your donation has been successfully submitted and is currently pending review.",
+            "Staff will check it and let you know once it's received.",
         type: "donation_update",
     });
 
@@ -536,7 +538,11 @@ exports.updateDonation = async (req, res) => {
         );
 
     if (newStatus === "cancelled" && oldStatus !== "cancelled") {
-        await notifyDonorNotReceived(donation);
+        await notifyDonorOfDecision(donation, false);
+    }
+
+    if (newStatus === "received" && oldStatus !== "received") {
+        await notifyDonorOfDecision(donation, true);
     }
 
     return res.status(200).json({

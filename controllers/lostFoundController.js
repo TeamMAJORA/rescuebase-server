@@ -15,6 +15,17 @@ const { generateMatches } = require("../services/lostFoundMatchingService");
 const stripLegacyContact = require("../utils/stripLegacyContact");
 const { closeApplicationsForUnavailablePet } = require("../services/applicantNotifier");
 
+// "Near Ayala Center, Cebu City, Cebu City, Central Visayas, 6000, Philippines" -> "Ayala Center, Cebu City"
+function shortPlaceName(location) {
+    const parts = String(location || "")
+        .replace(/^near\s+/i, "")
+        .split(",")
+        .map((part) => part.trim())
+        .filter((part, index, all) => part && all.indexOf(part) === index);
+
+    return parts.slice(0, 2).join(", ") || "Cebu";
+}
+
 // In-app notification for one user, found by email. Never throws.
 async function notifyUserInApp(email, title, message) {
     try {
@@ -107,11 +118,11 @@ function describeMatchForOwner(owner, other, isConfirmedByStaff) {
 
         return isConfirmedByStaff
             ? {
-                title: "Shelter Animal Confirmed as a Match",
+                title: "Shelter animal confirmed as a match",
                 message: `Shelter staff confirmed that a ${species} at the shelter matches ${ownPetName}. Open Lost & Found to claim it.`,
             }
             : {
-                title: "A Shelter Animal May Be Your Pet",
+                title: "A shelter animal may be your pet",
                 message: `A ${species} admitted to the shelter may be ${ownPetName}. Open Lost & Found to check it and claim it if it's yours.`,
             };
     }
@@ -120,11 +131,11 @@ function describeMatchForOwner(owner, other, isConfirmedByStaff) {
 
     return isConfirmedByStaff
         ? {
-            title: "Lost & Found Match Confirmed",
+            title: "Lost & Found match confirmed",
             message: `Shelter staff confirmed a matching ${other.reportType} report for ${petName}. Open Lost & Found to check it.`,
         }
         : {
-            title: "Possible Lost & Found Match",
+            title: "Possible Lost & Found match",
             message: `RescueBase found a possible matching ${other.reportType} report for ${petName}. Open Lost & Found to check it.`,
         };
 }
@@ -204,20 +215,20 @@ async function announceReportToAdopters(report, matchingResult) {
         if (!adopters.length) return;
 
         const species = String(report.species || "pet").toLowerCase();
-        const place = report.location || "Cebu";
+        const place = shortPlaceName(report.location);
 
         const announcement = report.linkedAnimal
             ? {
-                title: "Found Pet at the Shelter",
+                title: "Found pet at the shelter",
                 message: `A ${species} found near ${place} was brought to the shelter. If it's yours, open Lost & Found to claim it.`,
             }
             : report.reportType === "lost"
                 ? {
-                    title: "Lost Pet Reported",
-                    message: `${report.petName ? `${report.petName}, a ${species},` : `A ${species}`} was reported lost near ${place}. If you see it, open Lost & Found.`,
+                    title: "Lost pet reported",
+                    message: `${report.petName ? `${report.petName}, a ${species},` : `A ${species}`} was reported lost near ${place}. Seen it? Open Lost & Found.`,
                 }
                 : {
-                    title: "Found Pet Reported",
+                    title: "Found pet reported",
                     message: `A ${species} was found near ${place}. If it's yours, open Lost & Found to claim it.`,
                 };
 
@@ -906,7 +917,7 @@ exports.claimReport = async (req, res) => {
     if (report.linkedAnimal) {
         // Shelter intake: staff decide
         await notifyShelterStaff(
-            "New Ownership Claim",
+            "New ownership claim",
             `${claimantName} claimed ${petLabel} (shelter animal)` +
                 `${claim.proofPhotoUrl ? " with a proof photo" : ""}. ` +
                 `${pendingClaimCount > 1 ? `It now has ${pendingClaimCount} claims to compare. ` : ""}` +
@@ -915,14 +926,14 @@ exports.claimReport = async (req, res) => {
     } else if (claimType === "found") {
         await notifyUserInApp(
             report.reporterEmail,
-            "Someone Found Your Pet",
+            "Someone found your pet",
             `${claimantName} says they found ${petLabel}. Check their photo and details in Lost & Found → My Reports, ` +
                 "then approve or reject it."
         );
     } else {
         await notifyUserInApp(
             report.reporterEmail,
-            "Someone Claimed the Pet You Found",
+            "Someone claimed the pet you found",
             `${claimantName} says ${petLabel} you found is theirs. Check their proof in Lost & Found → My Reports, ` +
                 "contact them, then approve or reject the claim."
         );
@@ -1052,7 +1063,7 @@ exports.reviewClaim = async (req, res) => {
 
     await notifyUserInApp(
         claim.claimantEmail,
-        requested === "approved" ? "Claim Approved" : "Claim Not Approved",
+        requested === "approved" ? "Claim approved" : "Claim not approved",
         requested === "approved"
             ? approvedMessage
             : isFoundClaim
@@ -1063,7 +1074,7 @@ exports.reviewClaim = async (req, res) => {
     for (const otherClaim of otherClaimsRejected) {
         await notifyUserInApp(
             otherClaim.claimantEmail,
-            "Claim Not Approved",
+            "Claim not approved",
             `Another claim for ${claimedPetName} was approved, so yours was closed. Thank you for helping.`
         );
     }
