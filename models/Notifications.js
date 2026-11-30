@@ -37,6 +37,7 @@ const notificationSchema = new mongoose.Schema(
                 "donation_update",
                 "medical_update",
                 "lost_found_update",
+                "feedback_reply",
             ],
             default: "general",
         },

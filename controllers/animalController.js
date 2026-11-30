@@ -26,7 +26,7 @@ async function notifyAdoptersAboutAnimal(animal) {
     await Notification.insertMany(
         adopters.map((adopter) => ({
             user: adopter._id,
-            title: "New Pet Available for Adoption",
+            title: "New pet available",
             message:
                 `${animal.name} is now available for adoption at RescueBase.`,
             type: "adoption_update",

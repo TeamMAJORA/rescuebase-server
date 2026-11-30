@@ -38,7 +38,7 @@ async function closeApplicationsForUnavailablePet(animalId, petName, reason) {
                 if (application.applicantUserId) {
                     await Notification.create({
                         user: application.applicantUserId,
-                        title: "Adoption Application Closed",
+                        title: "Application closed",
                         message:
                             `Your application for ${application.petName} was closed. ` +
                             `${rejectionReason} You can browse other pets that are available.`,
