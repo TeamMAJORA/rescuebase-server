@@ -14,6 +14,13 @@ const {
 } = require("../services/emailService");
 const { removeShelterListing } = require("./lostFoundController");
 
+// Interview times are shown in the shelter's time zone, not the server's (the server may run in UTC)
+const SHELTER_TIME_ZONE = "Asia/Manila";
+const formatShelterDate = (date) =>
+    date.toLocaleDateString("en-PH", { timeZone: SHELTER_TIME_ZONE, month: "short", day: "numeric", year: "numeric" });
+const formatShelterTime = (date) =>
+    date.toLocaleTimeString("en-PH", { timeZone: SHELTER_TIME_ZONE, hour: "numeric", minute: "2-digit" });
+
 // In-app notice to every admin and staff account. Never throws.
 async function notifyApplicationReviewers(title, message) {
     try {
@@ -40,6 +47,20 @@ async function createLedgerEntrySafely(data) {
     } catch (error) {
         console.error("Adoption ledger error:", error);
     }
+}
+
+// A foster may apply for the pet in their own care even before staff list it for adoption;
+// staff still review and approve the application as usual
+async function isApplicantsFosterPet(animalId, applicantEmail) {
+    const fosterEmail = String(applicantEmail || "").trim().toLowerCase();
+    if (!animalId || !fosterEmail) return false;
+    return Boolean(await FosterAssignment.findOne({ animalId, status: "active", fosterEmail }));
+}
+
+function adoptableAnimalFilter(animalId, isOwnFosterPet) {
+    return isOwnFosterPet
+        ? { _id: animalId, adoptionStatus: "available" }
+        : { _id: animalId, availabilityStatus: "available", adoptionStatus: "available" };
 }
 
 exports.submitApplication = async (req, res) => {
@@ -81,11 +102,8 @@ exports.submitApplication = async (req, res) => {
         throw error;
     }
 
-    const animal = await Animal.findOne({
-        _id: animalId,
-        availabilityStatus: "available",
-        adoptionStatus: "available",
-    }).lean();
+    const isOwnFosterPet = await isApplicantsFosterPet(animalId, email);
+    const animal = await Animal.findOne(adoptableAnimalFilter(animalId, isOwnFosterPet)).lean();
 
     if (!animal) {
         const animalExists = await Animal.exists({ _id: animalId });
@@ -160,7 +178,7 @@ exports.submitApplication = async (req, res) => {
 
     await Notification.create({
         user: application.applicantUserId,
-        title: "Adoption Application Submitted",
+        title: "Application submitted",
         message:
             `Your adoption application for ${application.petName} has been submitted and is pending review.`,
         type: "application_update",
@@ -386,14 +404,13 @@ exports.updateApplicationStatus = async (req, res) => {
     };
 
     let adoptedAnimal = null;
+    let isOwnFosterPet = false;
 
     if (status === "approved") {
+        isOwnFosterPet = await isApplicantsFosterPet(application.animalId, application.email);
+
         adoptedAnimal = await Animal.findOneAndUpdate(
-            {
-                _id: application.animalId,
-                availabilityStatus: "available",
-                adoptionStatus: "available",
-            },
+            adoptableAnimalFilter(application.animalId, isOwnFosterPet),
             {
                 $set: {
                     adoptionStatus: "adopted",
@@ -446,10 +463,10 @@ exports.updateApplicationStatus = async (req, res) => {
                         availabilityStatus: "unavailable",
                     },
                     {
-                        $set: {
-                            adoptionStatus: "available",
-                            availabilityStatus: "available",
-                        },
+                        // A foster's own pet may not have been listed: leave it unlisted rather than guess
+                        $set: isOwnFosterPet
+                            ? { adoptionStatus: "available" }
+                            : { adoptionStatus: "available", availabilityStatus: "available" },
                     }
                 );
             } catch (rollbackError) {
@@ -500,7 +517,7 @@ exports.updateApplicationStatus = async (req, res) => {
             try {
                 await Notification.create({
                     user: other.applicantUserId,
-                    title: "Adoption Application Update",
+                    title: "Application closed",
                     message:
                         `Your application for ${other.petName} was closed ` +
                         "because another application was approved.",
@@ -577,38 +594,44 @@ exports.updateApplicationStatus = async (req, res) => {
         }
     }
 
+    let notificationTitle;
     let notificationMessage;
 
     switch (status) {
         case "interview_scheduled":
+            notificationTitle = "Interview scheduled";
             notificationMessage =
-                `Your interview for ${application.petName} is scheduled for ` +
-                `${application.interviewSchedule.toLocaleString()}.`;
+                `Your interview for ${application.petName} is on ` +
+                `${formatShelterDate(application.interviewSchedule)}, ${formatShelterTime(application.interviewSchedule)}. ` +
+                "The shelter will contact you about the details.";
             break;
 
         case "interview_completed":
+            notificationTitle = "Interview done";
             notificationMessage =
-                `Your interview for ${application.petName} has been completed. ` +
-                "The final decision is pending.";
+                `Your interview for ${application.petName} is done. ` +
+                "The shelter will send its decision soon.";
             break;
 
         case "approved":
+            notificationTitle = "Application approved";
             notificationMessage =
-                `Your adoption application for ${application.petName} ` +
-                "has been approved.";
+                `Your adoption application for ${application.petName} was approved. ` +
+                "The shelter will contact you to arrange pickup.";
             break;
 
         case "rejected":
+            notificationTitle = "Application not approved";
             notificationMessage =
                 `Your adoption application for ${application.petName} ` +
-                `was rejected. Reason: ${reviewNotes}`;
+                `was not approved. Reason: ${reviewNotes}`;
             break;
     }
 
     try {
         await Notification.create({
             user: application.applicantUserId,
-            title: "Adoption Application Update",
+            title: notificationTitle,
             message: notificationMessage,
             type: "application_update",
         });
@@ -616,8 +639,8 @@ exports.updateApplicationStatus = async (req, res) => {
         if (status === "interview_scheduled") {
             await sendInterviewScheduleEmail(
                 application.email,
-                application.interviewSchedule.toLocaleDateString(),
-                application.interviewSchedule.toLocaleTimeString()
+                formatShelterDate(application.interviewSchedule),
+                formatShelterTime(application.interviewSchedule)
             );
         } else if (status === "approved" || status === "rejected") {
             await sendApplicationUpdateEmail(
@@ -729,6 +752,11 @@ exports.withdrawApplication = async (req, res) => {
             reason: application.withdrawalReason,
         },
     });
+
+    await notifyApplicationReviewers(
+        "Application withdrawn",
+        `${application.fullName} withdrew their application for ${application.petName}.`
+    );
 
     return res.status(200).json({
         success: true,

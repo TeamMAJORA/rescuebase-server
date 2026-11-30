@@ -12,16 +12,17 @@ exports.getActivityLogs = async (req, res) => {
 
     const filter = {};
 
-    // Admin can view all logs, while other authorized users
-    // are restricted to their own activity.
-    if (role !== "admin") {
+    // Only admins see everyone's activity; staff and volunteers see only their own.
+    const canSeeAllLogs = role === "admin";
+
+    if (!canSeeAllLogs) {
         if (!mongoose.isValidObjectId(authenticatedUserId)) {
             const error = new Error("Invalid authenticated user ID.");
             error.statusCode = 401;
             throw error;
         }
 
-        // Ignore any userId supplied by a non-admin.
+        // Ignore any userId a non-admin supplies.
         filter.user = authenticatedUserId;
     } else if (userId) {
         if (!mongoose.isValidObjectId(userId)) {

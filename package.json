@@ -1,4 +1,8 @@
 {
+  "scripts": {
+    "start": "node index.js",
+    "test": "node --test"
+  },
   "dependencies": {
     "archiver": "^7.0.1",
     "bcrypt": "^6.0.0",

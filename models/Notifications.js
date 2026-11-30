@@ -37,8 +37,15 @@ const notificationSchema = new mongoose.Schema(
                 "donation_update",
                 "medical_update",
                 "lost_found_update",
+                "feedback_reply",
             ],
             default: "general",
+        },
+
+        // The record it is about (e.g. a foster assignment), so the bell can open it
+        relatedId: {
+            type: mongoose.Schema.Types.ObjectId,
+            default: null,
         },
 
         read: {

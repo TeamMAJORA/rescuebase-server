@@ -1,8 +1,10 @@
 const mongoose = require("mongoose");
 const GISLocation = require("../models/GISLocation");
+const LostFoundReport = require("../models/LostFoundReport");
 const User = require("../models/User");
 const Shelter = require("../models/Shelter");
 const stripLegacyContact = require("../utils/stripLegacyContact");
+const { assertWithinServiceArea } = require("../utils/serviceArea");
 
 exports.createLocation = async (req, res) => {
     const petName = String(req.body.petName || "").trim();
@@ -23,10 +25,16 @@ exports.createLocation = async (req, res) => {
         throw error;
     }
 
+    if (["lost", "found"].includes(reportType)) {
+        const error = new Error(
+            "Lost and found pets are reported in Lost & Found. They show on the map from there."
+        );
+        error.statusCode = 400;
+        throw error;
+    }
+
     if (
         ![
-            "lost",
-            "found",
             "stray",
             "rescue",
             "intake",
@@ -74,6 +82,8 @@ exports.createLocation = async (req, res) => {
         error.statusCode = 400;
         throw error;
     }
+
+    assertWithinServiceArea(latitude, longitude);
 
     const userId = req.user?.id;
 
@@ -158,6 +168,8 @@ exports.createStraySighting = async (req, res) => {
         throw e;
     }
 
+    assertWithinServiceArea(latitude, longitude);
+
     const userId = req.user?.id;
 
     if (!userId) {
@@ -203,6 +215,42 @@ exports.createStraySighting = async (req, res) => {
     })
 }
 
+// Lost and found pins come straight from Lost & Found (one source of truth, no copies).
+// Reports without a map point are skipped. Reunited / closed reports show as "resolved".
+async function loadLostFoundMapPins({ onlyOpen = false } = {}) {
+    const reports = await LostFoundReport.find({
+        "coordinates.latitude": { $ne: null },
+        "coordinates.longitude": { $ne: null },
+        ...(onlyOpen ? { status: { $nin: ["reunited", "rejected"] } } : {}),
+    })
+        .select("petName reportType species location coordinates status description reporterName photoUrl createdAt updatedAt")
+        .lean();
+
+    return reports.map((report) => {
+        const speciesKey = String(report.species || "").trim().toLowerCase();
+        return {
+            _id: report._id,
+            source: "lost-found",
+            lostFoundReportId: report._id,
+            petName: report.petName || "Unknown",
+            reportType: report.reportType,
+            species: ["dog", "cat", "other"].includes(speciesKey) ? speciesKey : "unknown",
+            locationName: report.location,
+            latitude: report.coordinates.latitude,
+            longitude: report.coordinates.longitude,
+            status: ["reunited", "rejected"].includes(report.status) ? "resolved" : "open",
+            description: report.description || "",
+            photoUrl: report.photoUrl || "",
+            createdBy: null,
+            createdByName: report.reporterName || "",
+            createdAt: report.createdAt,
+            updatedAt: report.updatedAt,
+        };
+    });
+}
+
+const newestFirst = (a, b) => new Date(b.createdAt) - new Date(a.createdAt);
+
 exports.getAllLocations = async (
     req,
     res
@@ -236,20 +284,41 @@ exports.getAllLocations = async (
                 .toLowerCase();
     }
 
-    const locations =
+    const gisLocations =
         await GISLocation.find(
             filter
         )
             .populate("createdBy", "role")
-            .sort({
-                createdAt: -1,
-            });
-
+            .lean();
+    const lostFoundPins = (await loadLostFoundMapPins()).filter((pin) =>
+        Object.entries(filter).every(([field, value]) => pin[field] === value)
+    );
+    const locations = [...gisLocations, ...lostFoundPins].sort(newestFirst);
     return res.status(200).json({
         success: true,
         locations,
     });
 };
+
+// Lost and found pins are usually someone's home, so the public map only gets
+// an approximate spot (snapped to a ~200 m grid). Strays keep their exact
+// sighting point because volunteers use this endpoint to find them.
+const PUBLIC_PIN_GRID_STEPS_PER_DEGREE = 500;
+
+function approximateCoordinate(value) {
+    const number = Number(value);
+    if (!Number.isFinite(number)) return value;
+    return Math.round(number * PUBLIC_PIN_GRID_STEPS_PER_DEGREE) / PUBLIC_PIN_GRID_STEPS_PER_DEGREE;
+}
+
+function hideExactHomeLocation(location) {
+    if (location.reportType !== "lost" && location.reportType !== "found") return location;
+    return {
+        ...location,
+        latitude: approximateCoordinate(location.latitude),
+        longitude: approximateCoordinate(location.longitude),
+    };
+}
 
 exports.getPublicLocations = async (
     req,
@@ -269,15 +338,17 @@ exports.getPublicLocations = async (
             .select(
                 "_id petName reportType species locationName latitude longitude status description createdAt"
             )
-            .sort({
-                createdAt: -1,
-            })
             .lean();
-
+    const lostFoundPins = (await loadLostFoundMapPins({ onlyOpen: true })).map(
+        ({ _id, source, lostFoundReportId, petName, reportType, species, locationName, latitude, longitude, status, description, photoUrl, createdAt }) =>
+            ({ _id, source, lostFoundReportId, petName, reportType, species, locationName, latitude, longitude, status, description, photoUrl, createdAt })
+    );
+    locations.push(...lostFoundPins);
+    locations.sort(newestFirst);
     return res.status(200).json({
         success: true,
         locations: locations.map((location) => ({
-            ...location,
+            ...hideExactHomeLocation(location),
             description: stripLegacyContact(location.description),
         })),
     });
@@ -380,6 +451,14 @@ exports.updateLocation = async (
             )
                 .trim()
                 .toLowerCase();
+
+        if (["lost", "found"].includes(updates.reportType)) {
+            const error = new Error(
+                "Lost and found pets are reported in Lost & Found."
+            );
+            error.statusCode = 400;
+            throw error;
+        }
     }
 
     if (
@@ -454,6 +533,15 @@ exports.updateLocation = async (
             error.statusCode = 400;
             throw error;
         }
+    }
+
+    if (updates.latitude !== undefined || updates.longitude !== undefined) {
+        // Only one coordinate sent: use the saved value for the other
+        const saved = await GISLocation.findById(locationId).select("latitude longitude");
+        assertWithinServiceArea(
+            updates.latitude ?? saved?.latitude,
+            updates.longitude ?? saved?.longitude
+        );
     }
 
     if (
@@ -609,7 +697,8 @@ exports.getHotspotAnalysis = async (req, res) => {
         },
         latitude: { $exists: true, $ne: null },
         longitude: { $exists: true, $ne: null },
-    }).select("latitude longitude reportType locationName");
+    }).select("latitude longitude reportType locationName").lean();
+    locations.push(...(await loadLostFoundMapPins({ onlyOpen: true })));
 
     const reports = locations.filter((location) => {
         const latitude = Number(location.latitude);
@@ -997,4 +1086,4 @@ exports.getAllShelters = async (req, res) => {
         success: true,
         shelters,
     });
-};
+};

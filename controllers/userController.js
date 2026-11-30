@@ -2,11 +2,13 @@ const bcrypt = require("bcrypt");
 const User = require("../models/User");
 const cleanUser = require("../utils/cleanUser");
 const Notification = require("../models/Notifications");
+const { withdrawOpenApplicationsForUser } = require("../services/applicantNotifier");
 
 const {
     sendRoleApplicationEmail,
 } = require("../services/emailService");
 const { validatePassword } = require("../utils/passwordPolicy");
+const { assertRealEmail } = require("../utils/emailCheck");
 
 const EMAIL_PREF_KEYS = ["adoption", "petAvailable", "foster", "lostFound", "donation", "rescue", "feedback"];
 
@@ -299,6 +301,9 @@ exports.adminCreateUser = async (req, res) => {
         throw error;
     }
 
+    // Staff-made accounts skip the email code, so the email must look real here too
+    await assertRealEmail(email);
+
     if (password.length < 6) {
         const error = new Error(
             "Password must be at least 6 characters."
@@ -371,6 +376,8 @@ exports.deactivateUser = async (req, res) => {
     user.status = "disabled";
     await user.save();
 
+    await withdrawOpenApplicationsForUser(user._id);
+
     return res.status(200).json({
         success: true,
         message: "User deactivated successfully.",
@@ -439,7 +446,7 @@ exports.submitRoleApplication = async (req, res) => {
                 await Notification.insertMany(
                     admins.map((admin) => ({
                         user: admin._id,
-                        title: "New Volunteer Application",
+                        title: "New volunteer application",
                         message: `${user.name || user.username || "A user"} applied to become a volunteer.`,
                         type: "role_application",
                     }))
@@ -557,15 +564,15 @@ exports.reviewRoleApplication = async (req, res) => {
                 user: user._id,
                 title:
                     decision === "approved"
-                        ? "Role Application Approved"
-                        : "Role Application Rejected",
+                        ? "Role application approved"
+                        : "Role application not approved",
                 message:
                     decision === "approved"
                         ? `Your application to become a ${applicationRole} has been approved. Please log out and log in again to open your ${applicationRole} dashboard.`
                         : `Your application to become a ${applicationRole} was rejected. Reason: ${String(
                               rejectionReason
                           ).trim()}`,
-                type: "application_update",
+                type: "role_application",
             });
         } catch (notifyError) {
             console.error("Role application notification error:", notifyError.message);

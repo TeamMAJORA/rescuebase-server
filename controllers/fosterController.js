@@ -8,6 +8,8 @@ const LedgerEntry = require("../models/LedgerEntry");
 const User = require("../models/User");
 const Notification = require("../models/Notifications");
 const { sendApplicationUpdateEmail, sendFosterUpdateEmail } = require("../services/emailService");
+const { VACCINE_REMINDER_DAYS, findDueVaccinations } = require("../utils/vaccinationDoses");
+const { remindFoster, vaccinationAlertsEnabled } = require("../jobs/vaccinationReminders");
 
 // email must have a function that returns a promise(promise??), and it must throw an error if the email fails to send
 async function sendEmailSafely(sendFn, ...args) {
@@ -27,6 +29,38 @@ async function createLedgerEntrySafely(data) {
             error
         );
     }
+}
+
+// A pet can go to a foster only while it is still in the shelter's care:
+// not adopted, not returned to its owner, and not already with another foster.
+async function findAnimalThatCanBeFostered(animalId) {
+    if (!mongoose.Types.ObjectId.isValid(animalId)) {
+        const error = new Error("Please select a registered pet.");
+        error.statusCode = 400;
+        throw error;
+    }
+
+    const animal = await Animal.findById(animalId);
+
+    if (!animal) {
+        const error = new Error("Selected pet was not found.");
+        error.statusCode = 404;
+        throw error;
+    }
+
+    if (animal.adoptionStatus === "adopted" || animal.adoptionStatus === "returned_to_owner") {
+        const error = new Error(`${animal.name} has left the shelter (adopted or returned to the owner).`);
+        error.statusCode = 400;
+        throw error;
+    }
+
+    if (animal.fosterStatus === "in_foster") {
+        const error = new Error(`${animal.name} is already in foster care.`);
+        error.statusCode = 400;
+        throw error;
+    }
+
+    return animal;
 }
 
 exports.createApplication = async (req, res) => {
@@ -150,7 +184,7 @@ exports.createApplication = async (req, res) => {
 
     // Let admins and staff know a new application is waiting (in-app + email)
     await notifyShelterStaff(
-        "New Foster Application",
+        "New foster application",
         `${application.applicantName} applied to become a foster caregiver.`
     );
 
@@ -385,8 +419,8 @@ exports.reviewApplication = async (req, res) => {
         await createFosterNotification(
             application.applicantEmail,
             application.status === "approved"
-                ? "Application Approved"
-                : "Application Rejected",
+                ? "Foster application approved"
+                : "Foster application not approved",
             application.status === "approved"
                 ? "Congratulations! Your foster application has been approved. Please log out and log in again to open your Foster Dashboard."
                 : `Unfortunately, your foster application was not approved. Reason: ${application.rejectionReason}`,
@@ -449,6 +483,13 @@ exports.updateMyApplication = async (req, res) => {
         if (req.body[field] === undefined) continue;
 
         let value = req.body[field];
+
+        // Approved fosters change capacity through a capacity request staff approve
+        if (field === "capacity" && application.status === "approved" && Number(value) !== application.capacity) {
+            const e = new Error("Use \"Foster more animals\" to change how many animals you can foster.");
+            e.statusCode = 400;
+            throw e;
+        }
 
         if (["hasChildren", "hasPets", "petFriendly"].includes(field)) value = Boolean(value);
         else if (field === "capacity") value = Number(value);
@@ -513,6 +554,162 @@ exports.updateMyApplication = async (req, res) => {
     return res.status(200).json({
         success: true,
         message: "Changes saved. The shelter has been notified.",
+        application,
+    });
+};
+
+// ===== Capacity request: an approved foster asks to foster more animals at once =====
+const MAX_FOSTER_CAPACITY = 10;
+
+async function findApprovedApplicationForUser(req) {
+    const applicantEmail = String(req.user?.email || "").trim().toLowerCase();
+
+    const application = await FosterApplication.findOne({
+        applicantEmail,
+        status: "approved",
+    }).sort({ createdAt: -1 });
+
+    if (!application) {
+        const e = new Error("Only approved fosters can ask to foster more animals.");
+        e.statusCode = 404;
+        throw e;
+    }
+
+    return application;
+}
+
+exports.requestMoreFosterCapacity = async (req, res) => {
+    const application = await findApprovedApplicationForUser(req);
+    const requestedCapacity = Number(req.body.requestedCapacity);
+    const reason = String(req.body.reason || "").trim().slice(0, 300);
+
+    if (application.capacityRequest?.status === "pending") {
+        const e = new Error("You already have a request waiting for review.");
+        e.statusCode = 409;
+        throw e;
+    }
+
+    if (
+        !Number.isInteger(requestedCapacity) ||
+        requestedCapacity <= application.capacity ||
+        requestedCapacity > MAX_FOSTER_CAPACITY
+    ) {
+        const e = new Error(
+            `Choose a number from ${application.capacity + 1} to ${MAX_FOSTER_CAPACITY}.`
+        );
+        e.statusCode = 400;
+        throw e;
+    }
+
+    application.capacityRequest = {
+        requestedCapacity,
+        reason,
+        status: "pending",
+        requestedAt: new Date(),
+        decidedAt: null,
+    };
+    await application.save();
+
+    await notifyShelterStaff(
+        "Foster capacity request",
+        `${application.applicantName} asks to foster up to ${requestedCapacity} animals (now ${application.capacity}).`,
+        { alsoEmail: false }
+    );
+
+    await createLedgerEntrySafely({
+        type: "foster",
+        action: "foster_capacity_requested",
+        actorName: application.applicantName,
+        actorEmail: application.applicantEmail,
+        targetType: "FosterApplication",
+        targetId: application._id.toString(),
+        description: `${application.applicantName} asked to foster up to ${requestedCapacity} animals (now ${application.capacity}).`,
+        status: "pending",
+        metadata: { currentCapacity: application.capacity, requestedCapacity },
+    });
+
+    return res.status(201).json({
+        success: true,
+        message: "Request sent. Staff will review it.",
+        application,
+    });
+};
+
+exports.cancelFosterCapacityRequest = async (req, res) => {
+    const application = await findApprovedApplicationForUser(req);
+
+    if (application.capacityRequest?.status !== "pending") {
+        const e = new Error("You have no request waiting for review.");
+        e.statusCode = 404;
+        throw e;
+    }
+
+    application.capacityRequest.status = "none";
+    await application.save();
+
+    return res.status(200).json({
+        success: true,
+        message: "Request cancelled.",
+        application,
+    });
+};
+
+exports.decideFosterCapacityRequest = async (req, res) => {
+    const decision = String(req.body.decision || "").trim().toLowerCase();
+
+    if (!["approved", "declined"].includes(decision)) {
+        const e = new Error("Decision must be approved or declined.");
+        e.statusCode = 400;
+        throw e;
+    }
+
+    const application = await FosterApplication.findById(req.params.id);
+
+    if (!application || application.capacityRequest?.status !== "pending") {
+        const e = new Error("This capacity request was not found or is already decided.");
+        e.statusCode = 404;
+        throw e;
+    }
+
+    if (application.status !== "approved") {
+        const e = new Error("This foster is no longer approved.");
+        e.statusCode = 400;
+        throw e;
+    }
+
+    const previousCapacity = application.capacity;
+    const requestedCapacity = application.capacityRequest.requestedCapacity;
+
+    application.capacityRequest.status = decision;
+    application.capacityRequest.decidedAt = new Date();
+    if (decision === "approved") application.capacity = requestedCapacity;
+    await application.save();
+
+    await createFosterNotification(
+        application.applicantEmail,
+        decision === "approved" ? "Capacity request approved" : "Capacity request declined",
+        decision === "approved"
+            ? `You can now foster up to ${requestedCapacity} animals at a time.`
+            : `Your request to foster up to ${requestedCapacity} animals was declined. Your limit stays at ${previousCapacity}.`
+    );
+
+    await createLedgerEntrySafely({
+        type: "foster",
+        action: `foster_capacity_${decision}`,
+        actorName: req.user?.name || req.user?.email || "Staff",
+        actorEmail: req.user?.email || "",
+        targetType: "FosterApplication",
+        targetId: application._id.toString(),
+        description: `Capacity request for ${application.applicantName} ${decision} (${previousCapacity} → ${requestedCapacity}).`,
+        status: decision,
+        metadata: { previousCapacity, requestedCapacity },
+    });
+
+    return res.status(200).json({
+        success: true,
+        message: decision === "approved"
+            ? `${application.applicantName} can now foster up to ${requestedCapacity} animals.`
+            : "Request declined.",
         application,
     });
 };
@@ -673,28 +870,9 @@ exports.createAssignment = async (req, res) => {
         throw error;
     }
 
-    // Link the assignment to a registered animal
+    // Link the assignment to a registered animal that is still in the shelter's care
     const animalId = String(req.body.animalId || "").trim();
-
-    if (!mongoose.Types.ObjectId.isValid(animalId)) {
-        const error = new Error("Please select a registered pet.");
-        error.statusCode = 400;
-        throw error;
-    }
-
-        const animal = await Animal.findById(animalId);
-
-    if (!animal) {
-        const error = new Error("Selected pet was not found.");
-        error.statusCode = 404;
-        throw error;
-    }
-
-    if (animal.adoptionStatus === "adopted" || animal.fosterStatus === "in_foster") {
-        const error = new Error(`${animal.name} is already adopted or in foster care.`);
-        error.statusCode = 400;
-        throw error;
-    }
+    const animal = await findAnimalThatCanBeFostered(animalId);
 
     const assignment =
         await FosterAssignment.create({
@@ -805,14 +983,14 @@ exports.createAssignment = async (req, res) => {
     await sendEmailSafely(
         sendFosterUpdateEmail,
         assignment.fosterEmail,
-        "New Foster Assignment.",
+        "New foster assignment",
         `You have been assigned to foster ${assignment.petName}. Please log in to RescueBase to view the care instructions and assignment details.`
     );
 
     await createFosterNotification(
         assignment.fosterEmail,
-        "New Foster Assignment",
-        `You have been assigned to foster ${assignment.petName}. Please log in to RescueBase to review your assignment.`
+        "New foster assignment",
+        `You have been assigned to foster ${assignment.petName}. Open My Foster Pet to see the details.`
     );
 
     return res.status(201).json({
@@ -898,12 +1076,38 @@ exports.getMyActiveAssignment = async (req, res) => {
             status: "active",
         })
             .sort({ createdAt: -1 })
-            .populate("animalId", "type age gender size");
+            .populate("animalId", "type age gender size")
+            .lean();
+
+    // Shots due within the reminder window (or overdue), so the dashboard can flag them
+    const dueVaccinations = await findDueVaccinations(
+        assignments.map((assignment) => assignment.animalId?._id).filter(Boolean),
+        new Date(Date.now() + VACCINE_REMINDER_DAYS * 24 * 60 * 60 * 1000)
+    );
+
+    // Anything flagged on the dashboard is also in the bell: remind now if the
+    // daily run hasn't yet (e.g. the pet was placed after this morning's run)
+    const unremindedDoses = dueVaccinations.filter(
+        (record) => !record.foster_reminder_sent_for || new Date(record.foster_reminder_sent_for).getTime() !== new Date(record.next_due_date).getTime()
+    );
+    if (unremindedDoses.length > 0 && (await vaccinationAlertsEnabled())) {
+        for (const record of unremindedDoses) {
+            const assignment = assignments.find((item) => String(item.animalId?._id) === String(record.animal_id));
+            await remindFoster({ record, petName: assignment?.petName || "Your foster pet", fosterEmail: email, fosterUserId: req.user?.id || req.user?._id });
+        }
+    }
+
+    const withVaccinations = assignments.map((assignment) => ({
+        ...assignment,
+        dueVaccinations: dueVaccinations
+            .filter((record) => String(record.animal_id) === String(assignment.animalId?._id))
+            .map((record) => ({ _id: record._id, vaccineName: record.vaccine_name, dueDate: record.next_due_date })),
+    }));
 
     return res.status(200).json({
         success: true,
-        assignment: assignments[0] || null,
-        assignments,
+        assignment: withVaccinations[0] || null,
+        assignments: withVaccinations,
     });
 };
 
@@ -1038,6 +1242,12 @@ exports.submitAssignmentUpdate = async (req, res) => {
         },
     });
 
+    await notifyShelterStaff(
+        "Foster weekly update",
+        `${assignment.fosterName} sent a weekly update for ${assignment.petName}. See it in Foster Care.`,
+        { alsoEmail: false, relatedId: assignment._id }
+    );
+
     return res.status(200).json({
         success: true,
         message:
@@ -1146,6 +1356,12 @@ exports.submitBehaviorEvaluation = async (req, res) => {
                 assignment.fosterEmail,
         },
     });
+
+    await notifyShelterStaff(
+        "Behavior evaluation to review",
+        `${assignment.fosterName} sent a behavior evaluation for ${assignment.petName}. Review it in Foster Care.`,
+        { alsoEmail: false, relatedId: assignment._id }
+    );
 
     return res.status(200).json({
         success: true,
@@ -1321,13 +1537,13 @@ exports.acceptBehaviorEvaluation = async (req, res) => {
     await sendEmailSafely(
         sendFosterUpdateEmail,
         assignment.fosterEmail,
-        "Behavioral Evaluation Accepted",
+        "Behavior evaluation accepted",
         `Your behavioral evaluation for ${assignment.petName} has been reviewed and accepted. Thank you! Your foster care continues until the planned end date.`
     );
 
     await createFosterNotification(
         assignment.fosterEmail,
-        "Behavioral Evaluation Accepted",
+        "Behavior evaluation accepted",
         `Your behavioral evaluation for ${assignment.petName} has been reviewed and accepted. Your foster care continues until the planned end date.`
     );
 
@@ -1398,13 +1614,13 @@ exports.returnBehaviorEvaluation = async (req, res) => {
     await sendEmailSafely(
         sendFosterUpdateEmail,
         assignment.fosterEmail,
-        "Behavior Evaluation Needs Changes",
+        "Behavior evaluation needs changes",
         `Your behavioral evaluation for ${assignment.petName} was sent back for revision. Reason: ${reason}`
     );
 
     await createFosterNotification(
         assignment.fosterEmail,
-        "Behavior Evaluation Needs Changes",
+        "Behavior evaluation needs changes",
         `Your behavioral evaluation for ${assignment.petName} was sent back. Reason: ${reason}`
     );
 
@@ -1523,7 +1739,7 @@ exports.completeAssignment = async (req, res) => {
 
     await notifyFoster(
         assignment.fosterEmail,
-        "Foster Assignment Completed",
+        "Foster assignment completed",
         `Your foster assignment for ${assignment.petName} has been completed. Thank you for caring for ${assignment.petName}!`
     );
 
@@ -1622,7 +1838,8 @@ exports.updateAssignment = async (req, res) => {
     }
 
     if (req.body.newAnimalId) {
-        allowedUpdates.animalId = req.body.newAnimalId;
+        const newAnimal = await findAnimalThatCanBeFostered(String(req.body.newAnimalId).trim());
+        allowedUpdates.animalId = newAnimal._id;
     }
 
     if (
@@ -1703,7 +1920,7 @@ exports.updateAssignment = async (req, res) => {
     await sendEmailSafely(
         sendFosterUpdateEmail,
         assignment.fosterEmail,
-        "Foster Assignment Updated",
+        "Foster assignment updated",
         `Your foster assignment for ${assignment.petName} has been updated. Please log in to RescueBase to view the latest details.`
     );
 
@@ -1808,7 +2025,7 @@ exports.deleteAssignment = async (req, res) => {
 
     await notifyFoster(
         assignment.fosterEmail,
-        "Assignment Cancelled",
+        "Assignment cancelled",
         `Your foster assignment for ${assignment.petName} has been cancelled by the shelter.`
     );
 
@@ -1821,22 +2038,24 @@ exports.deleteAssignment = async (req, res) => {
 // ===== Early return: foster requests, admin/staff confirm or decline =====
 const RETURN_REASONS = ["Medical", "Behavior", "Personal", "Emergency"];
 
-// Tell every admin/staff account (in-app always, email too)
-async function notifyShelterStaff(title, message) {
+// Tell every admin/staff account (in-app always, email unless alsoEmail is false)
+async function notifyShelterStaff(title, message, { alsoEmail = true, relatedId = null } = {}) {
     try {
         const staff = await User.find({ role: { $in: ["admin", "staff"] } }).select("_id email");
 
         if (staff.length) {
             await Notification.insertMany(
-                staff.map((user) => ({ user: user._id, title, message, type: "foster_update" }))
+                staff.map((user) => ({ user: user._id, title, message, type: "foster_update", relatedId }))
             );
         }
 
-        await Promise.allSettled(
-            staff.map((user) => sendFosterUpdateEmail(user.email, title, message))
-        );
+        if (alsoEmail) {
+            await Promise.allSettled(
+                staff.map((user) => sendFosterUpdateEmail(user.email, title, message))
+            );
+        }
     } catch (error) {
-        console.error("Return request staff notification error:", error);
+        console.error("Shelter staff notification error:", error);
     }
 }
 
@@ -1883,6 +2102,37 @@ async function askFosterForWeeklyUpdate(assignment, askedByName) {
 }
 
 // Admin/staff: ask the foster for a weekly update now
+// Admin/staff opened an assignment: its unseen weekly reports become "seen" for the foster
+exports.markWeeklyUpdatesSeen = async (req, res) => {
+    const { id } = req.params;
+
+    if (!mongoose.isValidObjectId(id)) {
+        return res.status(400).json({ success: false, message: "Invalid assignment ID." });
+    }
+
+    const assignment = await FosterAssignment.findById(id);
+
+    if (!assignment) {
+        return res.status(404).json({ success: false, message: "Foster assignment not found." });
+    }
+
+    const unseen = (assignment.updates || []).filter((update) => !update.seenAt);
+
+    if (unseen.length > 0) {
+        const viewer = await User.findById(req.user?.id || req.user?._id).select("name username");
+        const seenByName = viewer?.name || viewer?.username || "Shelter staff";
+        const seenAt = new Date();
+
+        unseen.forEach((update) => {
+            update.seenAt = seenAt;
+            update.seenByName = seenByName;
+        });
+        await assignment.save();
+    }
+
+    return res.status(200).json({ success: true, marked: unseen.length });
+};
+
 exports.requestWeeklyUpdate = async (req, res) => {
     const { id } = req.params;
 
@@ -2050,7 +2300,8 @@ exports.requestReturn = async (req, res) => {
 
     await notifyShelterStaff(
         urgent ? "URGENT: Foster return request" : "Foster return request",
-        `${assignment.fosterName} asked to return ${assignment.petName} (${reason}).${when}`
+        `${assignment.fosterName} asked to return ${assignment.petName} (${reason}).${when}`,
+        { relatedId: assignment._id }
     );
 
     return res.status(200).json({
@@ -2264,6 +2515,13 @@ exports.submitMedicalRequest = async (req, res) => {
             issue,
         },
     });
+
+    const isUrgentMedicalRequest = urgency === "High" || urgency === "Emergency";
+    await notifyShelterStaff(
+        isUrgentMedicalRequest ? `URGENT: Medical help for ${assignment.petName}` : `Medical help for ${assignment.petName}`,
+        `${assignment.fosterName} asked for medical help (${urgency}): ${String(issue).replace(/[.\s]+$/, "")}. See it in Foster Care.`,
+        { alsoEmail: isUrgentMedicalRequest, relatedId: assignment._id }
+    );
 
     return res.status(201).json({
         success: true,

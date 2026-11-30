@@ -12,6 +12,7 @@ const {
 const { withPersonality } = require("../services/personalityService");
 const { listShelterIntakeAsFoundReport, removeShelterListing } = require("./lostFoundController");
 const LostFoundReport = require("../models/LostFoundReport");
+const { closeApplicationsForUnavailablePet } = require("../services/applicantNotifier");
 
 async function notifyAdoptersAboutAnimal(animal) {
     const adopters = await User.find({
@@ -25,7 +26,7 @@ async function notifyAdoptersAboutAnimal(animal) {
     await Notification.insertMany(
         adopters.map((adopter) => ({
             user: adopter._id,
-            title: "New Pet Available for Adoption",
+            title: "New pet available",
             message:
                 `${animal.name} is now available for adoption at RescueBase.`,
             type: "adoption_update",
@@ -121,6 +122,7 @@ exports.createAnimal = async (req, res) => {
         medicalStatus: String(
             req.body.medicalStatus || ""
         ).trim(),
+        spayNeuterStatus: String(req.body.spayNeuterStatus || "Unknown").trim(),
         behaviorNotes: String(
             req.body.behaviorNotes || ""
         ).trim(),
@@ -232,10 +234,17 @@ exports.getAllAnimals = async (req, res) => {
     });
 };
 
+// Staff and admin: the review queue. Volunteers: only the intakes they logged, in every status,
+// so they can follow what happened to each one
 exports.getPendingIntakes = async (req, res) => {
-    const intakes = await Animal.find({
-        intakeStatus: "pending_review",
-    }).sort({
+    const filter = req.user?.role === "volunteer"
+        ? {
+            createdByEmail: String(req.user.email || "").trim().toLowerCase(),
+            intakeStatus: { $in: ["pending_review", "approved", "rejected"] },
+        }
+        : { intakeStatus: "pending_review" };
+
+    const intakes = await Animal.find(filter).sort({
         createdAt: -1,
     });
 
@@ -411,6 +420,7 @@ exports.updateAnimal = async (req, res) => {
         "image",
         "description",
         "medicalStatus",
+        "spayNeuterStatus",
         "behaviorNotes",
         "behaviorAssessedBy",
         "behaviorAssessedAt",
@@ -516,6 +526,11 @@ exports.updateAnimal = async (req, res) => {
 
     if (!wasAvailable && isAvailable) {
         await notifyAdoptersAboutAnimal(animal);
+    }
+
+    // Any open application is rejected automatically when the pet stops being available
+    if (wasAvailable && !isAvailable) {
+        await closeApplicationsForUnavailablePet(animal._id, animal.name, "");
     }
 
     return res.status(200).json({

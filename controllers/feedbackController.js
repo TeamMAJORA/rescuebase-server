@@ -182,7 +182,7 @@ exports.replyToFeedback = async (req, res) => {
             user: feedback.user,
             title: "We replied to your feedback",
             message: reply.length > 180 ? `${reply.slice(0, 177)}...` : reply,
-            type: "general",
+            type: "feedback_reply",
         });
         notified = true;
     } catch (error) {

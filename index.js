@@ -83,7 +83,6 @@ const userRoutes = require("./routes/userRoutes");
 const donationRoutes = require("./routes/donationRoutes");
 const animalRoutes = require("./routes/animalRoutes");
 const fosterNotifications = require("./routes/fosterNotifications");
-const medicalRequests = require("./routes/medicalRequests");
 const lostFoundRoutes = require("./routes/lostFoundRoutes");
 const notificationRoutes = require("./routes/notificationRoutes");
 const rescueRoutes = require("./routes/rescueAssignmentRoutes");
@@ -102,6 +101,7 @@ const activityLogRoutes = require("./routes/activityLogRoutes");
 const globalSettingsRoutes = require("./routes/globalSettingsRoutes");
 const foodInventoryRoutes = require("./routes/foodInventoryRoutes");
 const uploadRoutes = require("./routes/uploadRoutes");
+const cronRoutes = require("./routes/cronRoutes");
 
 // --------------------------------------------------
 // APPLICATION INITIALIZATION
@@ -196,18 +196,34 @@ app.use((req, res, next) => {
 // RATE LIMITING
 // --------------------------------------------------
 
+const TOO_MANY_REQUESTS_MESSAGE = {
+    success: false,
+    message: "Too many requests. Please try again later."
+};
+
+// Login, sign-up, OTP and password reset stay strict (protects against password guessing)
 app.use(
-    "/api",
+    "/api/auth",
     rateLimit({
         windowMs: 15 * 60 * 1000,
         limit: 300,
         standardHeaders: "draft-7",
         legacyHeaders: false,
+        message: TOO_MANY_REQUESTS_MESSAGE
+    })
+);
 
-        message: {
-            success: false,
-            message: "Too many requests. Please try again later."
-        }
+// Everything else: 100 a minute on average. The dashboards load several lists per page,
+// so the old 300 per 15 min locked out an admin after a few minutes of normal use.
+app.use(
+    "/api",
+    rateLimit({
+        windowMs: 15 * 60 * 1000,
+        limit: 1500,
+        standardHeaders: "draft-7",
+        legacyHeaders: false,
+        skip: (req) => req.path.startsWith("/auth"),
+        message: TOO_MANY_REQUESTS_MESSAGE
     })
 );
 
@@ -293,7 +309,6 @@ app.use("/api/users", userRoutes);
 app.use("/api/donations", donationRoutes);
 app.use("/api/animals", animalRoutes);
 app.use("/api/foster/notifications", fosterNotifications);
-app.use("/api/foster/medical", medicalRequests);
 app.use("/api/lost-found", lostFoundRoutes);
 app.use("/api/notifications", notificationRoutes);
 app.use("/api/rescue-assignments", rescueRoutes);
@@ -312,6 +327,7 @@ app.use("/api/activity-logs", activityLogRoutes);
 app.use("/api/settings", globalSettingsRoutes);
 app.use("/api/food-inventory", foodInventoryRoutes);
 app.use("/api/uploads", uploadRoutes);
+app.use("/api/cron", cronRoutes);
 
 // --------------------------------------------------
 // ROOT ENDPOINT
@@ -364,6 +380,10 @@ if (require.main === module) {
 
             app.listen(PORT, "0.0.0.0", () => {
                 console.log(`[Server] Running on port ${PORT}`);
+
+                // Local server only: on Vercel the reminders run from vercel.json "crons"
+                require("./jobs/vaccinationReminders")();
+                require("./jobs/fosterUpdateReminders")();
             });
         })
         .catch(error => {

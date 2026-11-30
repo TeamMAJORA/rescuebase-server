@@ -72,24 +72,44 @@ async function announceOpenRescue(assignment) {
     await Notification.insertMany(
         volunteers.map((volunteer) => ({
             user: volunteer._id,
-            title: "Open Rescue Available",
+            title: "Open rescue available",
             message: `"${assignment.title}" at ${assignment.location} is open. The first volunteer to claim it takes it.`,
             type: "rescue_update",
         }))
     );
 }
 
+// "Dec 3, 2026, 2:30 PM" in shelter time ("14:30" is the saved time of day)
+function describeSchedule(assignment) {
+    if (!assignment.scheduledDate) return "";
+
+    const day = new Date(assignment.scheduledDate).toLocaleDateString("en-PH", {
+        timeZone: "Asia/Manila", month: "short", day: "numeric", year: "numeric",
+    });
+    const [hours, minutes] = String(assignment.scheduledTime || "").split(":").map(Number);
+    if (!Number.isFinite(hours) || !Number.isFinite(minutes)) return day;
+
+    const time = `${hours % 12 || 12}:${String(minutes).padStart(2, "0")} ${hours < 12 ? "AM" : "PM"}`;
+    return `${day}, ${time}`;
+}
+
 async function notifyAssignedPerson(assignment) {
-    const message = `You have been assigned a new rescue task: ${assignment.title}.`;
+    const schedule = describeSchedule(assignment);
+    const isPriority = ["high", "urgent"].includes(assignment.priority);
+    const message =
+        `You were assigned "${assignment.title}" at ${assignment.location}` +
+        (schedule ? ` on ${schedule}` : "") +
+        "." +
+        (isPriority ? ` Priority: ${assignment.priority === "urgent" ? "Urgent" : "High"}.` : "");
 
     await createNotification({
         userId: assignment.volunteerId,
-        title: "New Rescue Assignment",
+        title: "New rescue assignment",
         message,
         type: "rescue_update",
     });
 
-    await emailSafely(assignment.volunteerEmail, "New Rescue Assignment", message);
+    await emailSafely(assignment.volunteerEmail, "New rescue assignment", message);
 }
 
 async function createNotification({
@@ -108,6 +128,25 @@ async function createNotification({
     });
 }
 
+
+// Optional map pin: both coordinates or neither
+function readPinCoordinates(body) {
+    const hasLatitude = body.latitude !== undefined && body.latitude !== null && body.latitude !== "";
+    const hasLongitude = body.longitude !== undefined && body.longitude !== null && body.longitude !== "";
+
+    if (!hasLatitude && !hasLongitude) return { latitude: null, longitude: null };
+
+    const latitude = Number(body.latitude);
+    const longitude = Number(body.longitude);
+
+    if (!hasLatitude || !hasLongitude || !Number.isFinite(latitude) || !Number.isFinite(longitude) || Math.abs(latitude) > 90 || Math.abs(longitude) > 180) {
+        const e = new Error("The map pin is invalid. Drop the pin again or clear it.");
+        e.statusCode = 400;
+        throw e;
+    }
+
+    return { latitude, longitude };
+}
 
 exports.createAssignment = async (req, res) => {
     const volunteerId = String(req.body.volunteerId || "").trim();
@@ -141,6 +180,8 @@ exports.createAssignment = async (req, res) => {
         e.statusCode = 400;
         throw e;
     }
+
+    const pin = readPinCoordinates(req.body);
 
     // No one chosen = open for any volunteer to claim
     const volunteer = volunteerId ? await findAssignablePerson(volunteerId) : null;
@@ -198,6 +239,8 @@ exports.createAssignment = async (req, res) => {
         title,
         description,
         location,
+        latitude: pin.latitude,
+        longitude: pin.longitude,
         scheduledDate,
         scheduledTime: String(req.body.scheduledTime || "").trim(),
         priority: req.body.priority || "normal",
@@ -341,14 +384,14 @@ exports.claimAssignment = async (req, res) => {
 
     await createNotification({
         userId: assignment.adminId,
-        title: "Open Rescue Claimed",
+        title: "Open rescue claimed",
         message: `${assignment.volunteerName} claimed "${assignment.title}".`,
         type: "rescue_update",
     });
 
     await emailSafely(
         assignment.adminEmail,
-        "Open Rescue Claimed",
+        "Open rescue claimed",
         `${assignment.volunteerName} claimed "${assignment.title}".`
     );
 
@@ -370,7 +413,11 @@ exports.getAssignmentById = async (req, res) => {
 
     const assignment = await RescueAssignment.findById(assignmentId);
 
-    if (!assignment) {
+    // Volunteers only see their own assignments or open ones, same as their lists
+    const hiddenFromVolunteer = req.user?.role === "volunteer" && assignment &&
+        assignment.status !== "open" && String(assignment.volunteerId || "") !== String(req.user.id);
+
+    if (!assignment || hiddenFromVolunteer) {
         const e = new Error("Rescue assignment not found.");
         e.statusCode = 404;
         throw e;
@@ -416,7 +463,7 @@ exports.acceptAssignment = async (req, res) => {
 
     await createNotification({
         userId: assignment.adminId,
-        title: "Rescue Assignment Accepted.",
+        title: "Rescue accepted",
         message:
             `${assignment.volunteerName} accepted "${assignment.title}".`,
         type: "rescue_update",
@@ -493,7 +540,7 @@ exports.declineAssignment = async (req, res) => {
 
     await createNotification({
         userId: assignment.adminId,
-        title: "Rescue Assignment Declined",
+        title: "Rescue declined",
         message,
         type: "rescue_update",
     });
@@ -501,7 +548,7 @@ exports.declineAssignment = async (req, res) => {
     if (assignment.adminEmail) {
         await emailSafely(
             assignment.adminEmail,
-            "Rescue Assignment Declined",
+            "Rescue declined",
             message
         );
     }
@@ -583,7 +630,7 @@ exports.dropAssignment = async (req, res) => {
 
     await createNotification({
         userId: assignment.adminId,
-        title: "Rescue Assignment Released",
+        title: "Rescue released",
         message: `${volunteerName} released "${assignment.title}" back to the Open rescue list.`,
         type: "rescue_update",
     });
@@ -591,7 +638,7 @@ exports.dropAssignment = async (req, res) => {
     if (assignment.adminEmail) {
         await emailSafely(
             assignment.adminEmail,
-            "Rescue Assignment Released",
+            "Rescue released",
             message
         );
     }
@@ -640,7 +687,7 @@ exports.startAssignment = async (req, res) => {
 
     await createNotification({
         userId: assignment.adminId,
-        title: "Rescue Assignment Started",
+        title: "Rescue started",
         message:
             `${assignment.volunteerName} started "${assignment.title}".`,
         type: "rescue_update",
@@ -648,7 +695,7 @@ exports.startAssignment = async (req, res) => {
 
     await emailSafely(
         assignment.adminEmail,
-        "Rescue Assignment Started",
+        "Rescue started",
         `${assignment.volunteerName} started "${assignment.title}".`
     );
 
@@ -703,14 +750,14 @@ exports.completeAssignment = async (req, res) => {
 
     await createNotification({
         userId: assignment.adminId,
-        title: "Rescue Assignment Completed",
+        title: "Rescue completed",
         message: completedMessage,
         type: "rescue_update",
     });
 
     await emailSafely(
         assignment.adminEmail,
-        "Rescue Assignment Completed",
+        "Rescue completed",
         completedMessage
     );
 
@@ -775,6 +822,10 @@ exports.updateAssignment = async (req, res) => {
             assignment[field] =
                 req.body[field];
         }
+    }
+
+    if (req.body.latitude !== undefined || req.body.longitude !== undefined) {
+        Object.assign(assignment, readPinCoordinates(req.body));
     }
 
     if (req.body.animalId !== undefined) {
@@ -882,12 +933,12 @@ exports.updateAssignment = async (req, res) => {
 
         await createNotification({
             userId: assignment.volunteerId,
-            title: "Rescue Assignment Updated",
+            title: "Rescue updated",
             message,
             type: "rescue_update",
         });
 
-        await emailSafely(assignment.volunteerEmail, "Rescue Assignment Updated", message);
+        await emailSafely(assignment.volunteerEmail, "Rescue updated", message);
     }
 
     return res.status(200).json({
@@ -943,7 +994,7 @@ exports.cancelAssignment = async (req, res) => {
 
     await createNotification({
         userId: assignment.volunteerId,
-        title: "Rescue Assignment Cancelled",
+        title: "Rescue cancelled",
         message:
             `Your rescue assignment "${assignment.title}" has been cancelled.`,
         type: "rescue_update",
@@ -951,7 +1002,7 @@ exports.cancelAssignment = async (req, res) => {
 
     await emailSafely(
         assignment.volunteerEmail,
-        "Rescue Assignment Cancelled",
+        "Rescue cancelled",
         `Your rescue assignment "${assignment.title}" has been cancelled.`
     );
 
@@ -1010,7 +1061,7 @@ exports.deleteAssignment = async (req, res) => {
     ) {
         await createNotification({
             userId: assignment.volunteerId,
-            title: "Rescue Assignment Removed",
+            title: "Rescue removed",
             message:
                 `The rescue assignment "${assignment.title}" has been removed.`,
             type: "rescue_update",
