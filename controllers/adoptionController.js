@@ -14,6 +14,13 @@ const {
 } = require("../services/emailService");
 const { removeShelterListing } = require("./lostFoundController");
 
+// Interview times are shown in the shelter's time zone, not the server's (the server may run in UTC)
+const SHELTER_TIME_ZONE = "Asia/Manila";
+const formatShelterDate = (date) =>
+    date.toLocaleDateString("en-PH", { timeZone: SHELTER_TIME_ZONE, month: "short", day: "numeric", year: "numeric" });
+const formatShelterTime = (date) =>
+    date.toLocaleTimeString("en-PH", { timeZone: SHELTER_TIME_ZONE, hour: "numeric", minute: "2-digit" });
+
 // In-app notice to every admin and staff account. Never throws.
 async function notifyApplicationReviewers(title, message) {
     try {
@@ -593,7 +600,7 @@ exports.updateApplicationStatus = async (req, res) => {
         case "interview_scheduled":
             notificationMessage =
                 `Your interview for ${application.petName} is scheduled for ` +
-                `${application.interviewSchedule.toLocaleString()}.`;
+                `${formatShelterDate(application.interviewSchedule)}, ${formatShelterTime(application.interviewSchedule)}.`;
             break;
 
         case "interview_completed":
@@ -626,8 +633,8 @@ exports.updateApplicationStatus = async (req, res) => {
         if (status === "interview_scheduled") {
             await sendInterviewScheduleEmail(
                 application.email,
-                application.interviewSchedule.toLocaleDateString(),
-                application.interviewSchedule.toLocaleTimeString()
+                formatShelterDate(application.interviewSchedule),
+                formatShelterTime(application.interviewSchedule)
             );
         } else if (status === "approved" || status === "rejected") {
             await sendApplicationUpdateEmail(
