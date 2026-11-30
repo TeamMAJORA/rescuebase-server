@@ -7,6 +7,7 @@ const generateToken = require("../utils/generateToken");
 const { getGlobalSettings } = require("../utils/globalSettings");
 const { validatePassword } = require("../utils/passwordPolicy");
 const { assertRealEmail } = require("../utils/emailCheck");
+const { COOKIE_NAME, isTrustedDevice, registerTrustedDevice } = require("../utils/trsutedDevice");
 
 const {
     sendOtpEmail, sendPasswordResetEmail
@@ -379,6 +380,28 @@ exports.emailLogin = async (req, res) => {
     user.loginOtpAttempts = 0;
     user.loginOtpLockedUntil = null;
 
+    const trustedToken = req.cookies?.[COOKIE_NAME];
+
+    const trusted = await isTrustedDevice(user, trustedToken);
+
+    if (trusted) {
+        await user.save();
+
+        const token = generateToken(
+            user,
+            settings.security.sessionTimeoutMinutes
+        );
+
+        return res.status(200).json({
+            success: true,
+            message: "Login successful.",
+            requiresOtp: false,
+            trustedDevice: true,
+            token,
+            user: cleanUser(user),
+        });
+    }
+
     await user.save();
     await sendOtpEmail(user.email, loginOtp);
 
@@ -483,11 +506,17 @@ exports.verifyLoginOtp = async (req, res) => {
 
     await user.save();
 
-    const token = generateToken(user, sessionTimeoutMinutes);
+    await registerTrustedDevice(user, req, res);
+
+    const token = generateToken(
+        user,
+        sessionTimeoutMinutes
+    );
 
     return res.status(200).json({
         success: true,
         message: "Login successful.",
+        trustedDevice: true,
         token,
         user: cleanUser(user),
     });
@@ -764,6 +793,28 @@ exports.googleLogin = async (req, res) => {
         const error = new Error("This account has been deactivated. Contact the shelter staff if you think this is a mistake.");
         error.statusCode = 403;
         throw error;
+    }
+
+    const trustedToken = req.cookies?.[COOKIE_NAME];
+
+    const trusted = await isTrustedDevice(user, trustedToken);
+
+    if (trusted) {
+        const settings = await getGlobalSettings();
+
+        const token = generateToken(
+            user,
+            settings.security.sessionTimeoutMinutes
+        );
+
+        return res.status(200).json({
+            success: true,
+            message: "Login successful.",
+            requiresOtp: false,
+            trustedDevice: true,
+            token,
+            user: cleanUser(user),
+        });
     }
 
     if (isLocked(user.loginOtpLockedUntil)) throw lockedError(user.loginOtpLockedUntil);

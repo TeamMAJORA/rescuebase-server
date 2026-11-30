@@ -200,6 +200,30 @@ const userSchema = new mongoose.Schema(
             select: false,
         },
 
+        trustedDevices: [
+            {
+                tokenHash: {
+                    type: String,
+                    required: true,
+                },
+                deviceName: {
+                    type: String,
+                    default: "Unknown Device",
+                },
+                createdAt: {
+                    type: Date,
+                    default: Date.now,
+                },
+                lastUsedAt: {
+                    type: Date,
+                    default: Date.now,
+                },
+                expiresAt: {
+                    type: Date,
+                    required: true,
+                },
+            },
+        ],
     },
     { timestamps: true }
 );
