@@ -2,6 +2,7 @@
 const jwt = require("jsonwebtoken");
 const { getGlobalSettings } = require("../utils/globalSettings");
 const User = require("../models/User");
+const UserCredentials = require("../models/UserCredentials");
 
 const DEACTIVATED_MESSAGE =
     "This account has been deactivated. Contact the shelter staff if you think this is a mistake.";
@@ -74,7 +75,10 @@ module.exports = async function verifyToken(req, res, next) {
 
         // A deactivated (or deleted) account is signed out on its next request,
         // not only when the session runs out
-        const account = await User.findById(decoded.id).select("status name username role").lean();
+        const [account, credentials] = await Promise.all([
+            User.findById(decoded.id).select("status name").lean(),
+            UserCredentials.findOne({ userId: decoded.id }).select("role username").lean(),
+        ]);
 
         if (!account) {
             return res.status(401).json({
@@ -91,8 +95,15 @@ module.exports = async function verifyToken(req, res, next) {
             });
         }
 
+        if (!credentials) {
+            return res.status(401).json({
+                success: false,
+                message: "This account no longer exists.",
+            });
+        }
+
         // Role comes from the database so a demotion takes effect on the next request
-        const role = String(account.role || "").trim().toLowerCase();
+        const role = String(credentials.role || "").trim().toLowerCase();
 
         if (!role) {
             return res.status(401).json({
@@ -106,7 +117,7 @@ module.exports = async function verifyToken(req, res, next) {
             email: decoded.email,
             role,
             name: account.name || "",
-            username: account.username || "",
+            username: credentials.username || "",
         };
 
         return next();

@@ -6,6 +6,7 @@ const bcrypt = require("bcrypt");
 
 const { mock, query, fakeDocument, callRoute, callHandler, stubSettings, sentEmails, newId } = require("./helpers/http");
 const User = require("../models/User");
+const UserCredentials = require("../models/UserCredentials");
 const Notification = require("../models/Notifications");
 const authRoutes = require("../routes/authRoutes");
 const userRoutes = require("../routes/userRoutes");
@@ -21,12 +22,27 @@ const STRONG_PASSWORD = "Abcdef1!";
 
 function signupBody(overrides = {}) {
     return {
+        firstName: "New",
+        lastName: "User",
         username: "newuser",
         email: "newuser@test.rescuebase",
         password: STRONG_PASSWORD,
         confirmPassword: STRONG_PASSWORD,
         ...overrides,
     };
+}
+
+// One fake document stands in for both halves of an account: the User (email, status, verified)
+// and its UserCredentials (role, password, codes). The controller reads each half from it.
+function stubAccount(account) {
+    mock.method(User, "findOne", () => query(account));
+    mock.method(User, "findById", () => query(account));
+    mock.method(UserCredentials, "findOne", () => query(account));
+    mock.method(UserCredentials, "updateOne", (filter, update) => {
+        if (account) Object.assign(account, update.$set || {});
+        return query({ modifiedCount: account ? 1 : 0 });
+    });
+    return account;
 }
 
 async function verifiedUser(overrides = {}) {
@@ -38,6 +54,7 @@ async function verifiedUser(overrides = {}) {
         verified: true,
         password: await bcrypt.hash(STRONG_PASSWORD, 4),
         passwordLoginAttempts: 0,
+        trustedDevices: [], // no remembered devices, so login asks for the emailed code
         ...overrides,
     });
 }
@@ -59,7 +76,7 @@ describe("Authentication & Account: Register, Log In & Reset Password", () => {
 
     test("CASE-002 | Description: User registers with an email that already has an account. | Expected: Registration fails with duplicate account message.", async () => {
         stubSettings();
-        mock.method(User, "findOne", () => query(fakeDocument({ verified: true, provider: "local" })));
+        stubAccount(fakeDocument({ verified: true, provider: "local" }));
         const created = mock.method(User, "create", async (data) => fakeDocument(data));
 
         const result = await callRoute(authRoutes, "POST", "/email/signup", { body: signupBody() });
@@ -85,27 +102,34 @@ describe("Authentication & Account: Register, Log In & Reset Password", () => {
         stubSettings();
         mock.method(User, "findOne", () => query(null));
         let savedData;
+        let savedCredentials;
         mock.method(User, "create", async (data) => { savedData = data; return fakeDocument(data); });
+        mock.method(UserCredentials, "create", async (data) => { savedCredentials = data; return fakeDocument(data); });
 
         const signup = await callRoute(authRoutes, "POST", "/email/signup", { body: signupBody() });
 
         assert.equal(signup.status, 201);
-        assert.equal(savedData.role, "adopter");
+        assert.equal(savedData.firstName, "New");
+        assert.equal(savedData.lastName, "User");
         assert.equal(savedData.verified, false);
-        assert.match(savedData.emailOtp, /^\d{6}$/);
+        assert.equal(savedCredentials.role, "adopter", "login data and role go to UserCredentials");
+        assert.equal(savedCredentials.username, "newuser");
+        assert.match(savedCredentials.emailOtp, /^\d{6}$/);
+        assert.equal(savedData.password, undefined, "no password on the User record");
         assert.equal(sentEmails.some((mail) => mail.name === "sendOtpEmail"), true);
         assert.equal(signup.body.user.password, undefined, "the password hash must not be returned");
 
         const pending = fakeDocument({
             ...savedData,
+            ...savedCredentials,
             emailOtpExpires: new Date(Date.now() + 60000),
             emailOtpAttempts: 0,
             role: "adopter",
         });
-        mock.method(User, "findOne", () => query(pending));
+        stubAccount(pending);
 
         const verify = await callRoute(authRoutes, "POST", "/email/verify-otp", {
-            body: { email: savedData.email, otp: savedData.emailOtp },
+            body: { email: savedData.email, otp: savedCredentials.emailOtp },
         });
 
         assert.equal(verify.status, 200);
@@ -116,7 +140,7 @@ describe("Authentication & Account: Register, Log In & Reset Password", () => {
     test("CASE-005 | Description: User enters a wrong or expired registration OTP. | Expected: Verification fails with error message.", async () => {
         stubSettings();
         const wrong = fakeDocument({ verified: false, emailOtp: "123456", emailOtpExpires: new Date(Date.now() + 60000), emailOtpAttempts: 0 });
-        mock.method(User, "findOne", () => query(wrong));
+        stubAccount(wrong);
         const wrongResult = await callRoute(authRoutes, "POST", "/email/verify-otp", { body: { email: "a@test.rescuebase", otp: "000000" } });
         assert.equal(wrongResult.status, 400);
         assert.match(wrongResult.body.message, /invalid otp/i);
@@ -125,7 +149,7 @@ describe("Authentication & Account: Register, Log In & Reset Password", () => {
         mock.restoreAll();
         stubSettings();
         const expired = fakeDocument({ verified: false, emailOtp: "123456", emailOtpExpires: new Date(Date.now() - 1000), emailOtpAttempts: 0 });
-        mock.method(User, "findOne", () => query(expired));
+        stubAccount(expired);
         const expiredResult = await callRoute(authRoutes, "POST", "/email/verify-otp", { body: { email: "a@test.rescuebase", otp: "123456" } });
         assert.equal(expiredResult.status, 400);
         assert.match(expiredResult.body.message, /expired/i);
@@ -134,7 +158,7 @@ describe("Authentication & Account: Register, Log In & Reset Password", () => {
 
     test("CASE-005 (new code) | Description: User requests a new registration OTP. | Expected: A new OTP is sent by email.", async () => {
         const pending = fakeDocument({ verified: false, emailOtp: "111111", emailOtpAttempts: 3 });
-        mock.method(User, "findOne", () => query(pending));
+        stubAccount(pending);
 
         const result = await callRoute(authRoutes, "POST", "/email/resend-otp", { body: { email: "a@test.rescuebase" } });
 
@@ -145,8 +169,8 @@ describe("Authentication & Account: Register, Log In & Reset Password", () => {
     });
 
     test("CASE-006 | Description: User signs in with Google. | Expected: Login OTP step starts.", async () => {
-        const existing = fakeDocument({ email: "google@test.rescuebase", role: "adopter", status: "active", provider: "google" });
-        mock.method(User, "findOne", () => query(existing));
+        const existing = fakeDocument({ email: "google@test.rescuebase", role: "adopter", status: "active", provider: "google", trustedDevices: [] });
+        stubAccount(existing);
         const controller = require("../controllers/authController");
 
         // The Firebase token check (verifyFirebaseToken) talks to Google, so the controller runs with the decoded user.
@@ -167,31 +191,31 @@ describe("Authentication & Account: Register, Log In & Reset Password", () => {
     });
 
     test("CASE-007 | Description: User leaves the email or password empty on login. | Expected: Login fails with required field message.", async () => {
-        const noPassword = await callRoute(authRoutes, "POST", "/email/login", { body: { email: "a@test.rescuebase", password: "" } });
+        const noPassword = await callRoute(authRoutes, "POST", "/email/login", { body: { login: "a@test.rescuebase", password: "" } });
         assert.equal(noPassword.status, 400);
         assert.deepEqual(noPassword.body.missingFields, ["password"]);
 
-        const noEmail = await callRoute(authRoutes, "POST", "/email/login", { body: { email: "", password: "x" } });
-        assert.equal(noEmail.status, 400);
-        assert.deepEqual(noEmail.body.missingFields, ["email"]);
+        const noLogin = await callRoute(authRoutes, "POST", "/email/login", { body: { login: "", password: "x" } });
+        assert.equal(noLogin.status, 400);
+        assert.deepEqual(noLogin.body.missingFields, ["login"]);
     });
 
     test("CASE-008 | Description: User enters a correct email and a wrong password. | Expected: Login fails with invalid credentials message.", async () => {
         const user = await verifiedUser();
-        mock.method(User, "findOne", () => query(user));
+        stubAccount(user);
 
-        const result = await callRoute(authRoutes, "POST", "/email/login", { body: { email: user.email, password: "Wrong#Pass1" } });
+        const result = await callRoute(authRoutes, "POST", "/email/login", { body: { login: user.email, password: "Wrong#Pass1" } });
 
         assert.equal(result.status, 401);
-        assert.match(result.body.message, /invalid email or password/i);
+        assert.match(result.body.message, /invalid username\/email or password/i);
         assert.equal(user.passwordLoginAttempts, 1);
     });
 
     test("CASE-009 | Description: User enters valid credentials and the correct login OTP. | Expected: Login succeeds and a token for the user's role is given.", async () => {
         const user = await verifiedUser({ role: "staff" });
-        mock.method(User, "findOne", () => query(user));
+        stubAccount(user);
 
-        const first = await callRoute(authRoutes, "POST", "/email/login", { body: { email: user.email, password: STRONG_PASSWORD } });
+        const first = await callRoute(authRoutes, "POST", "/email/login", { body: { login: user.email, password: STRONG_PASSWORD } });
         assert.equal(first.status, 200);
         assert.equal(first.body.requiresOtp, true);
         assert.equal(first.body.token, undefined, "no token before the OTP is entered");
@@ -203,13 +227,46 @@ describe("Authentication & Account: Register, Log In & Reset Password", () => {
         assert.equal(decoded.role, "staff");
     });
 
+    test("NEW | Description: User logs in with their username instead of the email. | Expected: Login OTP step starts and is sent to their email.", async () => {
+        const user = await verifiedUser({ username: "juan.dc" });
+        stubAccount(user);
+
+        const result = await callRoute(authRoutes, "POST", "/email/login", { body: { login: "Juan.DC", password: STRONG_PASSWORD } });
+
+        assert.equal(result.status, 200);
+        assert.equal(result.body.requiresOtp, true);
+        assert.equal(result.body.email, user.email, "the code step needs the email even though a username was typed");
+        assert.equal(sentEmails.some((mail) => mail.name === "sendOtpEmail" && mail.args[0] === user.email), true);
+    });
+
+    test("NEW | Description: User logs in with an email that has no account. | Expected: An adopter account is made and the sign-up code is sent.", async () => {
+        stubAccount(null);
+        let savedData;
+        let savedCredentials;
+        mock.method(User, "create", async (data) => { savedData = data; return fakeDocument(data); });
+        mock.method(UserCredentials, "create", async (data) => { savedCredentials = data; return fakeDocument(data); });
+
+        const result = await callRoute(authRoutes, "POST", "/email/login", { body: { login: "juan.cruz@test.rescuebase", password: STRONG_PASSWORD } });
+
+        assert.equal(result.status, 201);
+        assert.equal(result.body.accountCreated, true);
+        assert.equal(savedData.verified, false, "the email still has to be confirmed with the code");
+        assert.equal(savedCredentials.role, "adopter");
+        assert.equal(savedCredentials.username, "juan.cruz", "username comes from the email");
+        assert.equal(await bcrypt.compare(STRONG_PASSWORD, savedCredentials.password), true);
+        assert.equal(sentEmails.some((mail) => mail.name === "sendOtpEmail"), true);
+
+        const weak = await callRoute(authRoutes, "POST", "/email/login", { body: { login: "weak@test.rescuebase", password: "abc" } });
+        assert.equal(weak.status, 400, "the password rules still apply");
+    });
+
     test("CASE-010 | Description: User enters wrong login OTPs until the limit. | Expected: Login is locked.", async () => {
         const user = await verifiedUser({
             loginOtp: "123456",
             loginOtpExpires: new Date(Date.now() + 60000),
             loginOtpAttempts: 0,
         });
-        mock.method(User, "findOne", () => query(user));
+        stubAccount(user);
 
         let last;
         for (let attempt = 1; attempt <= 5; attempt++) {
@@ -226,9 +283,9 @@ describe("Authentication & Account: Register, Log In & Reset Password", () => {
     test("CASE-010 (log in again) | Description: Locked user logs in again with the right password. | Expected: No new code is sent; still locked.", async () => {
         stubSettings();
         const user = await verifiedUser({ loginOtpLockedUntil: new Date(Date.now() + 10 * 60000) });
-        mock.method(User, "findOne", () => query(user));
+        stubAccount(user);
 
-        const result = await callRoute(authRoutes, "POST", "/email/login", { body: { email: user.email, password: STRONG_PASSWORD } });
+        const result = await callRoute(authRoutes, "POST", "/email/login", { body: { login: user.email, password: STRONG_PASSWORD } });
 
         assert.equal(result.status, 429);
         assert.match(result.body.message, /try again in \d+ minute/i);
@@ -239,7 +296,7 @@ describe("Authentication & Account: Register, Log In & Reset Password", () => {
     test("CASE-005 (lock) | Description: User enters wrong registration OTPs until the limit, then asks for a new code. | Expected: Locked; no new code.", async () => {
         stubSettings();
         const pending = fakeDocument({ verified: false, emailOtp: "123456", emailOtpExpires: new Date(Date.now() + 60000), emailOtpAttempts: 0 });
-        mock.method(User, "findOne", () => query(pending));
+        stubAccount(pending);
 
         let last;
         for (let attempt = 1; attempt <= 5; attempt++) {
@@ -256,7 +313,7 @@ describe("Authentication & Account: Register, Log In & Reset Password", () => {
     test("CASE-013 (lock) | Description: User enters wrong reset OTPs until the limit. | Expected: Reset is locked; password unchanged.", async () => {
         stubSettings();
         const user = await verifiedUser({ passwordResetToken: "654321", passwordResetExpires: new Date(Date.now() + 60000), passwordResetAttempts: 0 });
-        mock.method(User, "findOne", () => query(user));
+        stubAccount(user);
         const oldHash = user.password;
 
         let last;
@@ -276,9 +333,9 @@ describe("Authentication & Account: Register, Log In & Reset Password", () => {
 
     test("CASE-011 | Description: Deactivated user tries to log in. | Expected: Login fails with account deactivated message.", async () => {
         const user = await verifiedUser({ status: "disabled" });
-        mock.method(User, "findOne", () => query(user));
+        stubAccount(user);
 
-        const result = await callRoute(authRoutes, "POST", "/email/login", { body: { email: user.email, password: STRONG_PASSWORD } });
+        const result = await callRoute(authRoutes, "POST", "/email/login", { body: { login: user.email, password: STRONG_PASSWORD } });
 
         assert.equal(result.status, 403);
         assert.match(result.body.message, /deactivated/i);
@@ -286,7 +343,7 @@ describe("Authentication & Account: Register, Log In & Reset Password", () => {
 
     test("CASE-012 | Description: User enters the correct reset OTP and a new valid password. | Expected: Password is updated.", async () => {
         const user = await verifiedUser({ passwordResetToken: "654321", passwordResetExpires: new Date(Date.now() + 60000) });
-        mock.method(User, "findOne", () => query(user));
+        stubAccount(user);
         const oldHash = user.password;
 
         const result = await callRoute(authRoutes, "POST", "/reset-password", {
@@ -301,7 +358,7 @@ describe("Authentication & Account: Register, Log In & Reset Password", () => {
     });
 
     test("CASE-013 | Description: User enters an invalid or expired reset OTP. | Expected: Password is not changed; error message shows.", async () => {
-        mock.method(User, "findOne", () => query(null));
+        stubAccount(null);
 
         const result = await callRoute(authRoutes, "POST", "/reset-password", {
             body: { email: "a@test.rescuebase", otp: "000000", password: "Newpass1!", confirmPassword: "Newpass1!" },
@@ -314,26 +371,26 @@ describe("Authentication & Account: Register, Log In & Reset Password", () => {
 
 describe("Authentication & Account: Update Profile & Account Settings", () => {
     test("CASE-014 | Description: User edits the profile with valid values. | Expected: Profile is updated.", async () => {
-        const me = await verifiedUser({ name: "Old Name", username: "oldname" });
-        mock.method(User, "findById", () => query(me));
-        mock.method(User, "exists", async () => null);
+        const me = await verifiedUser({ firstName: "Old", lastName: "Name", username: "oldname" });
+        stubAccount(me);
 
         const result = await callRoute(userRoutes, "PATCH", "/me", {
             role: "adopter",
-            body: { name: "New Name", username: "new.name_1" },
+            body: { firstName: "New", lastName: "Name", username: "new.name_1" },
         });
 
         assert.equal(result.status, 200);
+        assert.equal(result.body.user.firstName, "New");
         assert.equal(result.body.user.name, "New Name");
         assert.equal(result.body.user.username, "new.name_1");
-        assert.equal(me.savedTimes, 1);
+        assert.equal(me.savedTimes, 2, "the profile and the login data are each saved once");
     });
 
     test("CASE-015 | Description: User clears the required name field and saves. | Expected: Save fails with required field message.", async () => {
-        const me = await verifiedUser({ name: "Old Name" });
-        mock.method(User, "findById", () => query(me));
+        const me = await verifiedUser({ firstName: "Old", lastName: "Name" });
+        stubAccount(me);
 
-        const result = await callRoute(userRoutes, "PATCH", "/me", { role: "adopter", body: { name: "   " } });
+        const result = await callRoute(userRoutes, "PATCH", "/me", { role: "adopter", body: { firstName: "   " } });
 
         assert.equal(result.status, 400);
         assert.match(result.body.message, /name can't be empty/i);
@@ -342,7 +399,7 @@ describe("Authentication & Account: Update Profile & Account Settings", () => {
 
     test("CASE-016 | Description: User changes the password to a valid new one. | Expected: Password is updated.", async () => {
         const me = await verifiedUser();
-        mock.method(User, "findById", () => query(me));
+        stubAccount(me);
 
         const result = await callRoute(userRoutes, "PATCH", "/me/password", {
             role: "adopter",
@@ -355,7 +412,7 @@ describe("Authentication & Account: Update Profile & Account Settings", () => {
 
     test("CASE-017 | Description: User changes the password to one that breaks the rules. | Expected: Change fails with error message.", async () => {
         const me = await verifiedUser();
-        mock.method(User, "findById", () => query(me));
+        stubAccount(me);
         const before = me.password;
 
         const result = await callRoute(userRoutes, "PATCH", "/me/password", {
@@ -372,7 +429,7 @@ describe("Authentication & Account: Apply for Volunteer or Foster Role", () => {
     function stubApplicant(overrides = {}) {
         const adopter = fakeDocument({ role: "adopter", name: "Applicant", roleApplication: undefined, ...overrides });
         mock.method(User, "findById", () => query(adopter));
-        mock.method(User, "find", () => query([{ _id: newId() }]));
+        mock.method(UserCredentials, "find", () => query([{ userId: newId() }])); // the admins to notify
         const notified = mock.method(Notification, "insertMany", async () => []);
         return { adopter, notified };
     }
@@ -432,8 +489,8 @@ describe("Authentication & Account: Apply for Volunteer or Foster Role", () => {
 
     test("CASE-022 | Description: Applicant logs in after approval. | Expected: New role dashboard is shown.", async () => {
         const approved = await verifiedUser({ role: "volunteer" });
-        mock.method(User, "findOne", () => query(approved));
-        await callRoute(authRoutes, "POST", "/email/login", { body: { email: approved.email, password: STRONG_PASSWORD } });
+        stubAccount(approved);
+        await callRoute(authRoutes, "POST", "/email/login", { body: { login: approved.email, password: STRONG_PASSWORD } });
 
         const result = await callRoute(authRoutes, "POST", "/email/verify-login-otp", { body: { email: approved.email, otp: approved.loginOtp } });
 
@@ -472,8 +529,7 @@ describe("Authentication & Account: Review Role Applications", () => {
     });
 
     test("CASE-025 | Description: Admin approves a role application. | Expected: User gets the new role.", async () => {
-        const applicant = pendingApplicant();
-        mock.method(User, "findById", () => query(applicant));
+        const applicant = stubAccount(pendingApplicant());
         mock.method(Notification, "create", async () => ({}));
         const controller = require("../controllers/userController");
 
@@ -489,8 +545,7 @@ describe("Authentication & Account: Review Role Applications", () => {
     });
 
     test("CASE-026 | Description: Admin rejects a role application. | Expected: Application is rejected; role is unchanged.", async () => {
-        const applicant = pendingApplicant();
-        mock.method(User, "findById", () => query(applicant));
+        const applicant = stubAccount(pendingApplicant());
         mock.method(Notification, "create", async () => ({}));
         const controller = require("../controllers/userController");
 
@@ -510,8 +565,7 @@ describe("Authentication & Account: Review Role Applications", () => {
     });
 
     test("CASE-027 | Description: Admin decides on a role application. | Expected: Applicant is notified.", async () => {
-        const applicant = pendingApplicant();
-        mock.method(User, "findById", () => query(applicant));
+        const applicant = stubAccount(pendingApplicant());
         const created = mock.method(Notification, "create", async () => ({}));
         const controller = require("../controllers/userController");
 
@@ -531,12 +585,13 @@ describe("Authentication & Account: Review Role Applications", () => {
 
 describe("Authentication & Account: Manage Users, Roles & Account Status", () => {
     test("CASE-028 | Description: Admin creates a user with valid details. | Expected: User is created.", async () => {
-        mock.method(User, "findOne", () => query(null));
+        mock.method(User, "exists", () => query(null));
         mock.method(User, "create", async (data) => fakeDocument(data));
+        mock.method(UserCredentials, "create", async (data) => fakeDocument(data));
 
         const result = await callRoute(userRoutes, "POST", "/", {
             role: "admin",
-            body: { username: "staffer", email: "staffer@test.rescuebase", password: "secret1", role: "staff" },
+            body: { firstName: "Staff", lastName: "Member", username: "staffer", email: "staffer@test.rescuebase", password: "secret1", role: "staff" },
         });
 
         assert.equal(result.status, 201);
@@ -546,31 +601,32 @@ describe("Authentication & Account: Manage Users, Roles & Account Status", () =>
     });
 
     test("CASE-029 | Description: Admin creates a user with an email already in use. | Expected: Creation fails with error message.", async () => {
-        mock.method(User, "findOne", () => query(fakeDocument({ email: "taken@test.rescuebase" })));
+        mock.method(User, "exists", () => query({ _id: newId() }));
+        const created = mock.method(User, "create", async (data) => fakeDocument(data));
 
         const result = await callRoute(userRoutes, "POST", "/", {
             role: "admin",
-            body: { username: "dupe", email: "taken@test.rescuebase", password: "secret1", role: "staff" },
+            body: { firstName: "Dupe", lastName: "User", username: "dupe", email: "taken@test.rescuebase", password: "secret1", role: "staff" },
         });
 
         assert.equal(result.status, 409);
+        assert.equal(created.mock.callCount(), 0);
     });
 
     test("CASE-030 | Description: Admin edits a user's role and status. | Expected: Role and status are updated.", async () => {
-        const targetId = newId();
-        mock.method(User, "findById", () => query({ _id: targetId, role: "adopter", status: "active" }));
-        const updated = mock.method(User, "findByIdAndUpdate", () => query({ _id: targetId, role: "staff", status: "active" }));
+        const target = stubAccount(fakeDocument({ role: "adopter", status: "active" }));
         const controller = require("../controllers/userController");
 
         const result = await callHandler(controller.updateUser, {
             user: { id: newId(), role: "admin" },
-            params: { id: targetId },
+            params: { id: target._id },
             body: { role: "staff", status: "active" },
         });
 
         assert.equal(result.status, 200);
         assert.equal(result.body.user.role, "staff");
-        assert.deepEqual(updated.mock.calls[0].arguments[1].$set, { role: "staff", status: "active" });
+        assert.equal(target.role, "staff");
+        assert.equal(target.status, "active");
     });
 
     test("CASE-031 | Description: Admin deactivates a user. | Expected: User sees the deactivated message on the next request.", async () => {
@@ -588,7 +644,7 @@ describe("Authentication & Account: Manage Users, Roles & Account Status", () =>
         mock.restoreAll();
         stubSettings();
         mock.method(User, "findById", () => query({ _id: target._id, status: "disabled" }));
-        const token = generateToken({ _id: target._id, email: "x@test.rescuebase", role: "adopter" }, 60);
+        const token = generateToken({ _id: target._id, email: "x@test.rescuebase" }, "adopter", 60);
         const next = await callRoute(userRoutes, "GET", "/me", { headers: { authorization: `Bearer ${token}` } });
         assert.equal(next.status, 401);
         assert.equal(next.body.accountDisabled, true);
@@ -596,19 +652,19 @@ describe("Authentication & Account: Manage Users, Roles & Account Status", () =>
 
     test("CASE-032 | Description: Admin reactivates a user. | Expected: User can log in again.", async () => {
         const target = await verifiedUser({ status: "disabled" });
-        mock.method(User, "findOne", () => query(target));
-        const blocked = await callRoute(authRoutes, "POST", "/email/login", { body: { email: target.email, password: STRONG_PASSWORD } });
+        stubAccount(target);
+        const blocked = await callRoute(authRoutes, "POST", "/email/login", { body: { login: target.email, password: STRONG_PASSWORD } });
         assert.equal(blocked.status, 403);
 
         target.status = "active"; // what updateUser writes
-        const allowed = await callRoute(authRoutes, "POST", "/email/login", { body: { email: target.email, password: STRONG_PASSWORD } });
+        const allowed = await callRoute(authRoutes, "POST", "/email/login", { body: { login: target.email, password: STRONG_PASSWORD } });
         assert.equal(allowed.status, 200);
         assert.equal(allowed.body.requiresOtp, true);
     });
 
     test("CASE-033 | Description: Admin changes their own role or deactivates themselves. | Expected: Action is refused.", async () => {
         const adminId = newId();
-        mock.method(User, "findById", () => query({ _id: adminId, role: "admin", status: "active" }));
+        stubAccount(fakeDocument({ _id: adminId, role: "admin", status: "active" }));
         const controller = require("../controllers/userController");
 
         const roleChange = await callHandler(controller.updateUser, {

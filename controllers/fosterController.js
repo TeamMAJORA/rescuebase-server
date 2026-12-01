@@ -6,6 +6,7 @@ const FosterApplication = require("../models/FosterApplication");
 const Animal = require("../models/Animal");
 const LedgerEntry = require("../models/LedgerEntry");
 const User = require("../models/User");
+const { findUserIdsByRole, setRoleByEmail } = require("../utils/userAccounts");
 const Notification = require("../models/Notifications");
 const { sendApplicationUpdateEmail, sendFosterUpdateEmail } = require("../services/emailService");
 const { VACCINE_REMINDER_DAYS, findDueVaccinations } = require("../utils/vaccinationDoses");
@@ -379,10 +380,7 @@ exports.reviewApplication = async (req, res) => {
 
     // adopter to foster role upgrade if approved
     if (application.status === "approved") {
-        await User.updateOne(
-            { email: application.applicantEmail, role: "adopter" },
-            { $set: { role: "foster" } }
-        );
+        await setRoleByEmail(application.applicantEmail, "adopter", "foster");
     }
 
     if (application.status === "rejected") {
@@ -397,10 +395,7 @@ exports.reviewApplication = async (req, res) => {
         });
 
         if (!stillApproved && activeAssignments === 0) {
-            await User.updateOne(
-                { email: application.applicantEmail, role: "foster" },
-                { $set: { role: "adopter" } }
-            );
+            await setRoleByEmail(application.applicantEmail, "foster", "adopter");
         }
     }
 
@@ -769,11 +764,7 @@ exports.withdrawMyApplication = async (req, res) => {
         });
 
         if (!stillApproved) {
-            const result = await User.updateOne(
-                { email: applicantEmail, role: "foster" },
-                { $set: { role: "adopter" } }
-            );
-            roleChanged = result.modifiedCount > 0;
+            roleChanged = await setRoleByEmail(applicantEmail, "foster", "adopter");
         }
     }
 
@@ -2041,7 +2032,7 @@ const RETURN_REASONS = ["Medical", "Behavior", "Personal", "Emergency"];
 // Tell every admin/staff account (in-app always, email unless alsoEmail is false)
 async function notifyShelterStaff(title, message, { alsoEmail = true, relatedId = null } = {}) {
     try {
-        const staff = await User.find({ role: { $in: ["admin", "staff"] } }).select("_id email");
+        const staff = await User.find({ _id: { $in: await findUserIdsByRole(["admin", "staff"]) } }).select("_id email");
 
         if (staff.length) {
             await Notification.insertMany(

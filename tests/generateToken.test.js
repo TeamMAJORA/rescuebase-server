@@ -23,10 +23,10 @@ describe("generateToken", () => {
         const user = {
             _id: "64b7f0c2a1b2c3d4e5f60718",
             email: "staff.test@example.com",
-            role: "staff",
         };
+        const role = "staff"; // the role lives in UserCredentials, so it is passed in
 
-        const token = generateToken(user);
+        const token = generateToken(user, role);
 
         const decoded = jwt.verify(token, TEST_SECRET, {
             issuer: "RescueBase",
@@ -35,6 +35,6 @@ describe("generateToken", () => {
 
         assert.equal(decoded.id, user._id);
         assert.equal(decoded.email, user.email);
-        assert.equal(decoded.role, user.role);
+        assert.equal(decoded.role, role);
     });
 });

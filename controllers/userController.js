@@ -1,6 +1,17 @@
 const bcrypt = require("bcrypt");
 const User = require("../models/User");
-const cleanUser = require("../utils/cleanUser");
+const UserCredentials = require("../models/UserCredentials");
+const {
+    USERNAME_PATTERN,
+    USERNAME_RULE,
+    normalizeUsername,
+    joinFullName,
+    isUsernameTaken,
+    findUserIdsByRole,
+    attachCredentials,
+    accountJson,
+    PUBLIC_PROFILE_SELECT,
+} = require("../utils/userAccounts");
 const Notification = require("../models/Notifications");
 const { withdrawOpenApplicationsForUser } = require("../services/applicantNotifier");
 
@@ -18,45 +29,45 @@ function meError(message, statusCode = 400) {
     return error;
 }
 
-async function findMe(req, withPassword = false) {
-    const query = User.findById(req.user?.id);
-    const user = await (withPassword ? query.select("+password") : query);
-    if (!user) throw meError("Account not found.", 404);
-    return user;
+async function findMe(req) {
+    const user = await User.findById(req.user?.id);
+    const credentials = user ? await UserCredentials.findOne({ userId: user._id }).select("+password") : null;
+    if (!user || !credentials) throw meError("Account not found.", 404);
+    return { user, credentials };
 }
 
-function meResponse(user) {
-    const clean = cleanUser(user);
-    clean.hasPassword = Boolean(user.password) || user.provider === "local";
-    delete clean.password;
-    return clean;
+function meResponse(user, credentials) {
+    const account = accountJson(user, credentials);
+    account.hasPassword = Boolean(credentials.password) || credentials.provider === "local";
+    return account;
+}
+
+function readNamePart(value, label) {
+    const name = String(value).trim();
+    if (!name) throw meError(`${label} can't be empty.`);
+    if (name.length > 50) throw meError(`${label} is too long (50 characters max).`);
+    return name;
 }
 
 // GET /api/users/me
 exports.getMe = async (req, res) => {
-    const user = await findMe(req, true);
-    return res.status(200).json({ success: true, user: meResponse(user) });
+    const { user, credentials } = await findMe(req);
+    return res.status(200).json({ success: true, user: meResponse(user, credentials) });
 };
 
-// PATCH /api/users/me  { name, username, profileImage }
+// PATCH /api/users/me  { firstName, lastName, username, profileImage }
 exports.updateMe = async (req, res) => {
-    const user = await findMe(req, true);
+    const { user, credentials } = await findMe(req);
 
-    if (req.body.name !== undefined) {
-        const name = String(req.body.name).trim();
-        if (!name) throw meError("Name can't be empty.");
-        if (name.length > 80) throw meError("Name is too long (80 characters max).");
-        user.name = name;
-    }
+    if (req.body.firstName !== undefined) user.firstName = readNamePart(req.body.firstName, "First name");
+    if (req.body.lastName !== undefined) user.lastName = readNamePart(req.body.lastName, "Last name");
+    user.name = joinFullName(user.firstName, user.lastName);
 
     if (req.body.username !== undefined) {
-        const username = String(req.body.username).trim();
-        if (!/^[a-zA-Z0-9._]{3,30}$/.test(username)) {
-            throw meError("Username must be 3–30 letters, numbers, dots or underscores.");
-        }
-        const taken = await User.exists({ username, _id: { $ne: user._id } });
-        if (taken) throw meError("That username is already taken.", 409);
-        user.username = username;
+        const username = normalizeUsername(req.body.username);
+        if (!USERNAME_PATTERN.test(username)) throw meError(USERNAME_RULE);
+        if (await isUsernameTaken(username, user._id)) throw meError("That username is already taken.", 409);
+        credentials.username = username;
     }
 
     if (req.body.profileImage !== undefined) {
@@ -65,18 +76,18 @@ exports.updateMe = async (req, res) => {
         user.profileImage = image;
     }
 
-    await user.save();
-    return res.status(200).json({ success: true, message: "Profile updated.", user: meResponse(user) });
+    await Promise.all([user.save(), credentials.save()]);
+    return res.status(200).json({ success: true, message: "Profile updated.", user: meResponse(user, credentials) });
 };
 
 // PATCH /api/users/me/password  { currentPassword, newPassword }
 exports.changeMyPassword = async (req, res) => {
-    const user = await findMe(req, true);
+    const { user, credentials } = await findMe(req);
     const currentPassword = String(req.body.currentPassword || "");
     const newPassword = String(req.body.newPassword || "");
 
-    if (user.password) {
-        const ok = await bcrypt.compare(currentPassword, user.password);
+    if (credentials.password) {
+        const ok = await bcrypt.compare(currentPassword, credentials.password);
         if (!ok) throw meError("Your current password is incorrect.", 401);
     }
 
@@ -86,16 +97,16 @@ exports.changeMyPassword = async (req, res) => {
 
     await validatePassword(newPassword);
 
-    user.password = await bcrypt.hash(newPassword, 10);
-    if (user.provider !== "local" && !user.firebaseUid) user.provider = "local";
-    await user.save();
+    credentials.password = await bcrypt.hash(newPassword, 10);
+    if (credentials.provider !== "local" && !credentials.firebaseUid) credentials.provider = "local";
+    await credentials.save();
 
-    return res.status(200).json({ success: true, message: "Password changed.", user: meResponse(user) });
+    return res.status(200).json({ success: true, message: "Password changed.", user: meResponse(user, credentials) });
 };
 
 // PATCH /api/users/me/notifications  { emailPrefs: { adoption: true, ... } }
 exports.updateMyNotifications = async (req, res) => {
-    const user = await findMe(req, true);
+    const { user, credentials } = await findMe(req);
     const prefs = req.body?.emailPrefs;
 
     if (!prefs || typeof prefs !== "object") throw meError("Send your email choices as emailPrefs.");
@@ -107,17 +118,11 @@ exports.updateMyNotifications = async (req, res) => {
     });
 
     await user.save();
-    return res.status(200).json({ success: true, message: "Notification settings saved.", user: meResponse(user) });
+    return res.status(200).json({ success: true, message: "Notification settings saved.", user: meResponse(user, credentials) });
 };
 
 exports.getAllUsers = async (req, res) => {
-    const users = await User.find()
-        .select(
-            "-password -emailOtp -emailOtpExpires -emailOtpAttempts"
-        )
-        .sort({
-            createdAt: -1,
-        });
+    const users = await attachCredentials(await User.find().select(PUBLIC_PROFILE_SELECT).sort({ createdAt: -1 }).lean());
 
     return res.status(200).json({
         success: true,
@@ -128,12 +133,14 @@ exports.getAllUsers = async (req, res) => {
 
 // Only returns name + role, so staff can see it without exposing account details.
 exports.getStaffList = async (req, res) => {
-    const staff = await User.find({
-        role: { $in: ["staff", "admin"] },
+    const staff = await attachCredentials(await User.find({
+        _id: { $in: await findUserIdsByRole(["staff", "admin"]) },
         status: "active",
     })
-        .select("name username role")
-        .sort({ role: -1, name: 1 });
+        .select("name")
+        .sort({ name: 1 })
+        .lean());
+    staff.sort((a, b) => (a.role === b.role ? 0 : a.role === "staff" ? -1 : 1));
 
     return res.status(200).json({
         success: true,
@@ -150,12 +157,13 @@ exports.getVolunteerList = async (req, res) => {
     // ?includeStaff=1 also lists staff (used when assigning rescue tasks)
     const roles = String(req.query.includeStaff || "") === "1" ? ["volunteer", "staff"] : ["volunteer"];
 
-    const volunteers = await User.find({
-        role: { $in: roles },
+    const volunteers = await attachCredentials(await User.find({
+        _id: { $in: await findUserIdsByRole(roles) },
         status: { $in: ["active", null] },
     })
-        .select("name username email role")
-        .sort({ name: 1 });
+        .select("name email")
+        .sort({ name: 1 })
+        .lean());
 
     return res.status(200).json({
         success: true,
@@ -169,182 +177,132 @@ exports.getVolunteerList = async (req, res) => {
     });
 };
 
+const USER_EDIT_FIELDS = ["firstName", "lastName", "status", "verified", "profileImage"];
+const CREDENTIAL_EDIT_FIELDS = ["username", "role"];
+const ALLOWED_ROLES = ["admin", "adopter", "foster", "volunteer", "staff"];
+
+function pickFields(body, fields) {
+    return Object.fromEntries(fields.filter((field) => body[field] !== undefined).map((field) => [field, body[field]]));
+}
+
 exports.updateUser = async (req, res) => {
-    const allowedFields = [
-        "name",
-        "username",
-        "role",
-        "status",
-        "verified",
-        "profileImage",
-    ];
+    const userUpdates = pickFields(req.body, USER_EDIT_FIELDS);
+    const credentialUpdates = pickFields(req.body, CREDENTIAL_EDIT_FIELDS);
 
-    const allowedUpdates = {};
-
-    allowedFields.forEach((field) => {
-        if (req.body[field] !== undefined) {
-            allowedUpdates[field] =
-                req.body[field];
-        }
-    });
-
-    if (
-        Object.keys(allowedUpdates).length === 0
-    ) {
-        const error = new Error(
-            "No valid fields provided for this update."
-        );
-
-        error.statusCode = 400;
-        throw error;
+    if (!Object.keys(userUpdates).length && !Object.keys(credentialUpdates).length) {
+        throw meError("No valid fields provided for this update.");
     }
 
     // Admin safety: you can't change your own role or disable yourself,
     // and the last active admin can't be demoted or disabled
-    const target = await User.findById(req.params.id).select("role status");
+    const target = await User.findById(req.params.id);
+    const targetCredentials = target ? await UserCredentials.findOne({ userId: target._id }) : null;
 
-    if (!target) {
-        const error = new Error("User not found.");
-        error.statusCode = 404;
-        throw error;
-    }
+    if (!target || !targetCredentials) throw meError("User not found.", 404);
 
     const isSelf = String(req.user?.id || "") === String(target._id);
-    const newRole = allowedUpdates.role !== undefined
-        ? String(allowedUpdates.role).trim().toLowerCase()
-        : target.role;
-    const newStatus = allowedUpdates.status !== undefined
-        ? String(allowedUpdates.status).trim().toLowerCase()
+    const newRole = credentialUpdates.role !== undefined
+        ? String(credentialUpdates.role).trim().toLowerCase()
+        : targetCredentials.role;
+    const newStatus = userUpdates.status !== undefined
+        ? String(userUpdates.status).trim().toLowerCase()
         : target.status;
 
-    if (isSelf && newRole !== target.role) {
-        const error = new Error("You can't change your own role. Ask another admin.");
-        error.statusCode = 400;
-        throw error;
+    if (!ALLOWED_ROLES.includes(newRole)) throw meError("Invalid user role.");
+
+    if (isSelf && newRole !== targetCredentials.role) {
+        throw meError("You can't change your own role. Ask another admin.");
     }
 
-    if (isSelf && newStatus !== "active") {
-        const error = new Error("You can't deactivate your own account.");
-        error.statusCode = 400;
-        throw error;
-    }
+    if (isSelf && newStatus !== "active") throw meError("You can't deactivate your own account.");
 
     const losingAdmin =
-        target.role === "admin" &&
+        targetCredentials.role === "admin" &&
         target.status === "active" &&
         (newRole !== "admin" || newStatus !== "active");
 
     if (losingAdmin) {
         const otherAdmins = await User.countDocuments({
-            _id: { $ne: target._id },
-            role: "admin",
+            _id: { $ne: target._id, $in: await findUserIdsByRole("admin") },
             status: { $in: ["active", null] }, // older accounts may have no status saved
         });
 
-        if (otherAdmins === 0) {
-            const error = new Error("This is the only active admin. Make another admin first.");
-            error.statusCode = 400;
-            throw error;
-        }
+        if (otherAdmins === 0) throw meError("This is the only active admin. Make another admin first.");
     }
 
-    const user =
-        await User.findByIdAndUpdate(
-            req.params.id,
-            {
-                $set: allowedUpdates,
-            },
-            {
-                returnDocument: "after",
-                runValidators: true,
-            }
-        ).select(
-            "-password -emailOtp -emailOtpExpires -emailOtpAttempts"
-        );
-
-    if (!user) {
-        const error = new Error(
-            "User not found."
-        );
-
-        error.statusCode = 404;
-        throw error;
+    if (credentialUpdates.username !== undefined) {
+        const username = normalizeUsername(credentialUpdates.username);
+        if (!USERNAME_PATTERN.test(username)) throw meError(USERNAME_RULE);
+        if (await isUsernameTaken(username, target._id)) throw meError("That username is already taken.", 409);
+        targetCredentials.username = username;
     }
+
+    if (userUpdates.firstName !== undefined) userUpdates.firstName = readNamePart(userUpdates.firstName, "First name");
+    if (userUpdates.lastName !== undefined) userUpdates.lastName = readNamePart(userUpdates.lastName, "Last name");
+
+    target.set(userUpdates);
+    target.name = joinFullName(target.firstName, target.lastName);
+    targetCredentials.role = newRole;
+
+    await target.validate();
+    await targetCredentials.validate();
+    await Promise.all([target.save(), targetCredentials.save()]);
 
     return res.status(200).json({
         success: true,
-        message:
-            "User updated successfully.",
-        user,
+        message: "User updated successfully.",
+        user: accountJson(target, targetCredentials),
     });
 };
 
 exports.adminCreateUser = async (req, res) => {
-    const username = String(req.body.username || "").trim();
+    const firstName = readNamePart(req.body.firstName || "", "First name");
+    const lastName = readNamePart(req.body.lastName || "", "Last name");
+    const username = normalizeUsername(req.body.username);
     const email = String(req.body.email || "").trim().toLowerCase();
     const password = String(req.body.password || "");
-    const role = String(req.body.role || "adopter").trim();
+    const role = String(req.body.role || "adopter").trim().toLowerCase();
 
-    const allowedRoles = [
-        "admin",
-        "adopter",
-        "foster",
-        "volunteer",
-        "staff",
-    ];
-
-    if (!username || !email || !password) {
-        const error = new Error(
-            "Username, email, and password are required."
-        );
-        error.statusCode = 400;
-        throw error;
-    }
+    if (!USERNAME_PATTERN.test(username)) throw meError(USERNAME_RULE);
+    if (!email || !password) throw meError("Email and password are required.");
 
     // Staff-made accounts skip the email code, so the email must look real here too
     await assertRealEmail(email);
 
-    if (password.length < 6) {
-        const error = new Error(
-            "Password must be at least 6 characters."
-        );
-        error.statusCode = 400;
-        throw error;
-    }
+    if (password.length < 6) throw meError("Password must be at least 6 characters.");
 
-    if (!allowedRoles.includes(role)) {
-        const error = new Error("Invalid user role.");
-        error.statusCode = 400;
-        throw error;
-    }
+    if (!ALLOWED_ROLES.includes(role)) throw meError("Invalid user role.");
 
-    const existingUser = await User.findOne({ email });
-
-    if (existingUser) {
-        const error = new Error(
-            "An account with this email already exists."
-        );
-        error.statusCode = 409;
-        throw error;
-    }
-
-    const hashedPassword = await bcrypt.hash(password, 10);
+    if (await User.exists({ email })) throw meError("An account with this email already exists.", 409);
+    if (await isUsernameTaken(username)) throw meError("That username is already taken.", 409);
 
     const user = await User.create({
-        username,
-        name: username,
+        firstName,
+        lastName,
+        name: joinFullName(firstName, lastName),
         email,
-        password: hashedPassword,
-        provider: "local",
-        role,
         status: "active",
         verified: true,
     });
 
+    let credentials;
+    try {
+        credentials = await UserCredentials.create({
+            userId: user._id,
+            username,
+            password: await bcrypt.hash(password, 10),
+            provider: "local",
+            role,
+        });
+    } catch (error) {
+        await User.deleteOne({ _id: user._id });
+        throw error;
+    }
+
     return res.status(201).json({
         success: true,
         message: "User created successfully.",
-        user: cleanUser(user),
+        user: accountJson(user, credentials),
     });
 };
 
@@ -413,7 +371,7 @@ exports.submitRoleApplication = async (req, res) => {
             });
         }
 
-        if (user.role !== "adopter") {
+        if (req.user.role !== "adopter") {
             return res.status(403).json({
                 success: false,
                 message: "Only adopters can submit role applications.",
@@ -440,12 +398,12 @@ exports.submitRoleApplication = async (req, res) => {
         await user.save();
 
         try {
-            const admins = await User.find({ role: "admin" }).select("_id");
+            const adminIds = await findUserIdsByRole("admin");
 
-            if (admins.length) {
+            if (adminIds.length) {
                 await Notification.insertMany(
-                    admins.map((admin) => ({
-                        user: admin._id,
+                    adminIds.map((adminId) => ({
+                        user: adminId,
                         title: "New volunteer application",
                         message: `${user.name || user.username || "A user"} applied to become a volunteer.`,
                         type: "role_application",
@@ -475,9 +433,7 @@ exports.getMyRoleApplication = async (req, res) => {
     try {
         const userId = req.user.id || req.user._id;
 
-        const user = await User.findById(userId).select(
-            "role roleApplication"
-        );
+        const user = await User.findById(userId).select("roleApplication");
 
         if (!user) {
             return res.status(404).json({
@@ -542,7 +498,7 @@ exports.reviewRoleApplication = async (req, res) => {
             user.roleApplication.targetRole;
 
         if (decision === "approved") {
-            user.role = applicationRole;
+            await UserCredentials.updateOne({ userId: user._id }, { $set: { role: applicationRole } });
             user.roleApplication.status = "approved";
             user.roleApplication.rejectionReason = "";
         } else {
@@ -595,7 +551,7 @@ exports.reviewRoleApplication = async (req, res) => {
             success: true,
             message: `Application ${decision} successfully.`,
             application: user.roleApplication,
-            role: user.role,
+            role: decision === "approved" ? applicationRole : undefined,
         });
     } catch (error) {
         console.error(

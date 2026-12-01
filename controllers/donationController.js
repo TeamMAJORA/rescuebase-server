@@ -2,6 +2,7 @@ const mongoose = require("mongoose");
 
 const Donation = require("../models/Donations");
 const User = require("../models/User");
+const UserCredentials = require("../models/UserCredentials");
 const Notification = require("../models/Notifications");
 const { sendDonationConfirmationEmail } = require("../services/emailService");
 const NeededSupply = require("../models/NeededSupply.js")
@@ -58,9 +59,10 @@ const MAX_DONATION_QUANTITY = 1000;
 async function notifyDonorOfDecision(donation, wasReceived) {
     try {
         const email = String(donation.donorEmail || donation.createdByEmail || "").trim().toLowerCase();
-        const donor = email ? await User.findOne({ email }).select("_id role") : null;
+        const donor = email ? await User.findOne({ email }).select("_id") : null;
+        const donorCredentials = donor ? await UserCredentials.findOne({ userId: donor._id }).select("role").lean() : null;
 
-        if (!donor || ["admin", "staff"].includes(donor.role)) return;
+        if (!donorCredentials || ["admin", "staff"].includes(donorCredentials.role)) return;
 
         const what = donation.donationType === "Money"
             ? `Your ₱${Number(donation.amount || 0).toLocaleString("en-PH")} donation`
@@ -220,7 +222,7 @@ exports.createDonation = async (req, res) => {
         throw error;
     }
 
-    const creator = await User.findById(creatorId).select("name username email role");
+    const creator = await User.findById(creatorId).select("name email");
 
     if (!creator) {
         const error = new Error(

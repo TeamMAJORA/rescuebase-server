@@ -1,10 +1,14 @@
 const jwt = require("jsonwebtoken");
 
-function generateToken(user, sessionTimeoutMinutes = 120) {
+function generateToken(user, role, sessionTimeoutMinutes = 120) {
     if (!user) {
         throw new Error(
             "User information is required to generate an auth token."
         );
+    }
+
+    if (!role) {
+        throw new Error("A role is required to generate an auth token.");
     }
 
     if (!process.env.JWT_SECRET) {
@@ -26,7 +30,7 @@ function generateToken(user, sessionTimeoutMinutes = 120) {
     const payload = {
         id: user._id.toString(),
         email: user.email,
-        role: String(user.role).toLowerCase(),
+        role: String(role || "").toLowerCase(),
     };
 
     return jwt.sign(

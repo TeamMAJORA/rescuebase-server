@@ -5,6 +5,7 @@ const Animal = require("../models/Animal");
 const FosterAssignment = require("../models/FosterAssignment");
 const LedgerEntry = require("../models/LedgerEntry");
 const User = require("../models/User");
+const { findUserIdsByRole } = require("../utils/userAccounts");
 const Notification = require("../models/Notifications");
 
 const {
@@ -24,7 +25,7 @@ const formatShelterTime = (date) =>
 // In-app notice to every admin and staff account. Never throws.
 async function notifyApplicationReviewers(title, message) {
     try {
-        const reviewers = await User.find({ role: { $in: ["admin", "staff"] } }).select("_id");
+        const reviewers = (await findUserIdsByRole(["admin", "staff"])).map((_id) => ({ _id }));
 
         if (reviewers.length) {
             await Notification.insertMany(
@@ -336,7 +337,7 @@ exports.updateApplicationStatus = async (req, res) => {
     }
 
     const adminUser = await User.findById(adminId)
-        .select("name username email role");
+        .select("name email");
 
     if (!adminUser) {
         const error = new Error("Staff account was not found.");

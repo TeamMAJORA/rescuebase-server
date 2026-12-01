@@ -1,17 +1,35 @@
 const bcrypt = require("bcrypt");
-const crypto = require("crypto");
 const User = require("../models/User");
+const UserCredentials = require("../models/UserCredentials");
 const generateOtp = require("../utils/generateOtp");
-const cleanUser = require("../utils/cleanUser");
 const generateToken = require("../utils/generateToken");
 const { getGlobalSettings } = require("../utils/globalSettings");
 const { validatePassword } = require("../utils/passwordPolicy");
 const { assertRealEmail } = require("../utils/emailCheck");
 const { COOKIE_NAME, isTrustedDevice, registerTrustedDevice } = require("../utils/trsutedDevice");
+const {
+    USERNAME_PATTERN,
+    USERNAME_RULE,
+    normalizeUsername,
+    splitFullName,
+    joinFullName,
+    isUsernameTaken,
+    generateUniqueUsername,
+    accountJson,
+} = require("../utils/userAccounts");
 
 const {
     sendOtpEmail, sendPasswordResetEmail
 } = require("../services/emailService");
+
+const DEACTIVATED_MESSAGE = "This account has been deactivated. Contact the shelter staff if you think this is a mistake.";
+const INVALID_LOGIN_MESSAGE = "Invalid username/email or password.";
+const RESET_SENT_MESSAGE = "If an account is associated with this email, password reset instructions have been sent.";
+
+const OTP_FIELDS = "+emailOtp +emailOtpExpires +emailOtpAttempts +emailOtpLockedUntil";
+const LOGIN_OTP_FIELDS = "+loginOtp +loginOtpExpires +loginOtpAttempts +loginOtpLockedUntil";
+const RESET_FIELDS = "+passwordResetToken +passwordResetExpires +passwordResetAttempts +passwordResetLockedUntil";
+const PASSWORD_LOGIN_FIELDS = "+password +passwordLoginAttempts +passwordLoginLockedUntil";
 
 // One rule for every emailed code (sign-up, sign-in, password reset): each wrong code counts, and at the
 // Settings limit (Security: max login attempts) the code is cancelled and the account locks for the
@@ -25,107 +43,133 @@ function lockedError(lockedUntil) {
     return error;
 }
 
+function httpError(message, statusCode) {
+    const error = new Error(message);
+    error.statusCode = statusCode;
+    return error;
+}
+
 function triesLeftText(triesLeft) {
     return `${triesLeft} ${triesLeft === 1 ? "try" : "tries"} left.`;
 }
 
+const cleanEmail = (value) => String(value || "").trim().toLowerCase();
+
+// hiddenFields: "+field" paths that the model leaves out by default (password, codes)
+const findCredentials = (filter, hiddenFields = "") =>
+    hiddenFields ? UserCredentials.findOne(filter).select(hiddenFields) : UserCredentials.findOne(filter);
+
+async function findAccountByEmail(email, hiddenFields = "") {
+    const user = await User.findOne({ email });
+    if (!user) return { user: null, credentials: null };
+    return { user, credentials: await findCredentials({ userId: user._id }, hiddenFields) };
+}
+
+// Login accepts a username or an email
+async function findAccountByLogin(login, hiddenFields) {
+    const identifier = String(login || "").trim().toLowerCase();
+    if (!identifier) return { user: null, credentials: null };
+    if (identifier.includes("@")) return findAccountByEmail(identifier, hiddenFields);
+
+    const credentials = await findCredentials({ username: identifier }, hiddenFields);
+    const user = credentials ? await User.findById(credentials.userId) : null;
+    return { user, credentials: user ? credentials : null };
+}
+
+async function signedInResponse(res, user, credentials, message, extra = {}) {
+    const settings = await getGlobalSettings();
+    const token = generateToken(user, credentials.role, settings.security.sessionTimeoutMinutes);
+    return res.status(200).json({
+        success: true,
+        message,
+        ...extra,
+        token,
+        user: accountJson(user, credentials),
+    });
+}
+
+async function readSignupName(body) {
+    const firstName = String(body.firstName || "").trim();
+    const lastName = String(body.lastName || "").trim();
+    if (!firstName) throw httpError("First name is required.", 400);
+    if (!lastName) throw httpError("Last name is required.", 400);
+    if (firstName.length > 50 || lastName.length > 50) throw httpError("Names can be up to 50 characters.", 400);
+    return { firstName, lastName };
+}
+
 exports.emailSignup = async (req, res) => {
-    const username = String(req.body.username || "").trim();
-    const email = String(req.body.email || "").trim().toLowerCase();
+    const { firstName, lastName } = await readSignupName(req.body);
+    const username = normalizeUsername(req.body.username);
+    const email = cleanEmail(req.body.email);
     const password = String(req.body.password || "");
     const confirmPassword = String(req.body.confirmPassword || "");
 
-    if (!username) {
-        const error = new Error("Username is required.");
-        error.statusCode = 400;
-        throw error;
-    }
-
-    if (!email) {
-        const error = new Error("Email is required.");
-        error.statusCode = 400;
-        throw error;
-    }
+    if (!USERNAME_PATTERN.test(username)) throw httpError(USERNAME_RULE, 400);
+    if (!email) throw httpError("Email is required.", 400);
 
     // Format, provider typos ("mgail.cmo") and a domain that can actually receive the code
     await assertRealEmail(email);
 
-    if (!password) {
-        const error = new Error("Password is required.");
-        error.statusCode = 400;
-        throw error;
-    }
-
-    if (!confirmPassword) {
-        const error = new Error("Passwords confirm your password");
-        error.statusCode = 400;
-        throw error;
-    }
-
-    if (password !== confirmPassword) {
-        const error = new Error("Passwords do not match.");
-        error.statusCode = 400;
-        throw error;
-    }
+    if (!password) throw httpError("Password is required.", 400);
+    if (!confirmPassword) throw httpError("Please confirm your password.", 400);
+    if (password !== confirmPassword) throw httpError("Passwords do not match.", 400);
 
     await validatePassword(password);
 
-    const existingUser = await User.findOne({
-        email
-    }).select(
-        "+password +emailOtp +emailOtpExpires +emailOtpAttempts +emailOtpLockedUntil"
-    );
+    const { user: existingUser, credentials: existingCredentials } = await findAccountByEmail(email, OTP_FIELDS);
 
-    if (existingUser && !existingUser.verified && isLocked(existingUser.emailOtpLockedUntil)) {
-        throw lockedError(existingUser.emailOtpLockedUntil);
+    if (existingUser && !existingUser.verified && isLocked(existingCredentials?.emailOtpLockedUntil)) {
+        throw lockedError(existingCredentials.emailOtpLockedUntil);
     }
 
-    if (existingUser?.verified) {
-        const error = new Error("Email is already registered. Please login instead.");
-        error.statusCode = 409;
-        throw error;
+    if (existingUser?.verified) throw httpError("Email is already registered. Please login instead.", 409);
+
+    if (existingCredentials?.provider === "google") {
+        throw httpError("This email is already registered with Google Sign-In.", 409);
     }
 
-    if (existingUser && existingUser.provider === "google") {
-        const error = new Error("This email is already registered with Google Sign-In.");
-        error.statusCode = 409;
-        throw error;
-    }
-
-    const hashedPassword = await bcrypt.hash(password, 10);
+    if (await isUsernameTaken(username, existingUser?._id)) throw httpError("That username is already taken.", 409);
 
     const otp = generateOtp();
+    const unverifiedFields = {
+        firstName,
+        lastName,
+        name: joinFullName(firstName, lastName),
+        email,
+        status: "active",
+        verified: false,
+    };
+    const credentialFields = {
+        username,
+        password: await bcrypt.hash(password, 10),
+        provider: "local",
+        role: "adopter",
+        emailOtp: otp,
+        emailOtpExpires: new Date(Date.now() + 10 * 60 * 1000),
+        emailOtpAttempts: 0,
+    };
 
-    let user;
+    let user = existingUser;
+    let credentials = existingCredentials;
 
-    if (existingUser && !existingUser.verified) {
-        existingUser.username = username;
-        existingUser.email = email;
-        existingUser.password = hashedPassword;
-        existingUser.provider = "local";
-        existingUser.role = "adopter";
-        existingUser.status = "active";
-
-        existingUser.verified = false;
-        existingUser.emailOtp = otp;
-        existingUser.emailOtpExpires = new Date(Date.now() + 10 * 60 * 1000);
-
-        existingUser.emailOtpAttempts = 0;
-        user = await existingUser.save();
+    if (user) {
+        user.set(unverifiedFields);
+        await user.save();
     } else {
-        user = await User.create({
-            username,
-            name: username,
-            email,
-            password: hashedPassword,
-            provider: "local",
-            role: "adopter",
-            status: "active",
-            verified: false,
-            emailOtp: otp,
-            emailOtpExpires: new Date(Date.now() + 10 * 60 * 1000),
-            emailOtpAttempts: 0,
-        });
+        user = await User.create(unverifiedFields);
+    }
+
+    try {
+        if (credentials) {
+            credentials.set(credentialFields);
+            await credentials.save();
+        } else {
+            credentials = await UserCredentials.create({ userId: user._id, ...credentialFields });
+        }
+    } catch (error) {
+        // Never leave a new user without credentials: it could neither log in nor sign up again
+        if (!existingUser) await User.deleteOne({ _id: user._id });
+        throw error;
     }
 
     await sendOtpEmail(email, otp);
@@ -134,136 +178,86 @@ exports.emailSignup = async (req, res) => {
         success: true,
         message: "Signup successful. Please check your email for the OTP Code.",
         email,
-        user: cleanUser(user),
+        user: accountJson(user, credentials),
     });
 };
 
 exports.verifyOtp = async (req, res) => {
-    const email = String(req.body.email || "").trim().toLowerCase();
+    const email = cleanEmail(req.body.email);
     const otp = String(req.body.otp || "").trim();
 
-    if (!email) {
-        const error = new Error("Email is required.");
-        error.statusCode = 400;
-        throw error;
-    }
+    if (!email) throw httpError("Email is required.", 400);
+    if (!otp) throw httpError("OTP is required.", 400);
 
-    if (!otp) {
-        const error = new Error("OTP is required.");
-        error.statusCode = 400;
-        throw error;
-    }
+    const { user, credentials } = await findAccountByEmail(email, OTP_FIELDS);
 
-    const user = await User.findOne({
-        email,
-    }).select(
-        "+password +emailOtp +emailOtpExpires +emailOtpAttempts +emailOtpLockedUntil"
-    );
+    if (!user || !credentials) throw httpError("User not found.", 404);
 
-    if (!user) {
-        const error = new Error("User not found.");
-        error.statusCode = 404;
-        throw error;
-    }
-
-    if (!user.verified && isLocked(user.emailOtpLockedUntil)) {
-        throw lockedError(user.emailOtpLockedUntil);
+    if (!user.verified && isLocked(credentials.emailOtpLockedUntil)) {
+        throw lockedError(credentials.emailOtpLockedUntil);
     }
 
     if (user.verified) {
         return res.json({
             success: true,
             message: "Account is already verified.",
-            user: cleanUser(user),
+            user: accountJson(user, credentials),
         });
     }
 
-    if (!user.emailOtp || !user.emailOtpExpires) {
-        const error = new Error("No OTP Found. Please request a new code.");
-        error.statusCode = 400;
-        throw error;
+    if (!credentials.emailOtp || !credentials.emailOtpExpires) {
+        throw httpError("No OTP Found. Please request a new code.", 400);
     }
 
-    if (user.emailOtpExpires < new Date()) {
-        const error = new Error("OTP Expired. Please request a new code.");
-        error.statusCode = 400;
-        throw error;
+    if (credentials.emailOtpExpires < new Date()) {
+        throw httpError("OTP Expired. Please request a new code.", 400);
     }
 
-    const settings = await getGlobalSettings();
-    const { maxLoginAttempts, lockoutMinutes } = settings.security;
+    const { maxLoginAttempts, lockoutMinutes } = (await getGlobalSettings()).security;
 
-    if (user.emailOtp !== otp) {
-        user.emailOtpAttempts = (user.emailOtpAttempts || 0) + 1;
+    if (credentials.emailOtp !== otp) {
+        credentials.emailOtpAttempts = (credentials.emailOtpAttempts || 0) + 1;
 
-        if (user.emailOtpAttempts >= maxLoginAttempts) {
-            user.emailOtp = "";
-            user.emailOtpExpires = null;
-            user.emailOtpLockedUntil = new Date(Date.now() + lockoutMinutes * 60 * 1000);
-            await user.save();
-            throw lockedError(user.emailOtpLockedUntil);
+        if (credentials.emailOtpAttempts >= maxLoginAttempts) {
+            credentials.emailOtp = "";
+            credentials.emailOtpExpires = null;
+            credentials.emailOtpLockedUntil = new Date(Date.now() + lockoutMinutes * 60 * 1000);
+            await credentials.save();
+            throw lockedError(credentials.emailOtpLockedUntil);
         }
 
-        await user.save();
-        const error = new Error(`Invalid OTP. ${triesLeftText(maxLoginAttempts - user.emailOtpAttempts)}`);
-        error.statusCode = 400;
-        throw error;
+        await credentials.save();
+        throw httpError(`Invalid OTP. ${triesLeftText(maxLoginAttempts - credentials.emailOtpAttempts)}`, 400);
     }
 
     user.verified = true;
-    user.emailOtp = "";
-    user.emailOtpExpires = null;
-    user.emailOtpAttempts = 0;
-    user.emailOtpLockedUntil = null;
     await user.save();
 
-    const token = generateToken(
-        user,
-        settings.security.sessionTimeoutMinutes
-    );
+    credentials.emailOtp = "";
+    credentials.emailOtpExpires = null;
+    credentials.emailOtpAttempts = 0;
+    credentials.emailOtpLockedUntil = null;
+    await credentials.save();
 
-    return res.json({
-        success: true,
-        message: "Email verified successfully.",
-        token,
-        user: cleanUser(user),
-    });
+    return signedInResponse(res, user, credentials, "Email verified successfully.");
 };
 
 exports.resendOtp = async (req, res) => {
-    const email = String(req.body.email || "").trim().toLowerCase();
+    const email = cleanEmail(req.body.email);
 
-    if (!email) {
-        const error = new Error("Email is required.");
-        error.statusCode = 400;
-        throw error;
-    }
+    if (!email) throw httpError("Email is required.", 400);
 
-    const user = await User.findOne({
-        email,
-    }).select(
-        "+emailOtp +emailOtpExpires +emailOtpAttempts +emailOtpLockedUntil"
-    );
+    const { user, credentials } = await findAccountByEmail(email, OTP_FIELDS);
 
-    if (!user) {
-        const error = new Error("User not found.");
-        error.statusCode = 404;
-        throw error;
-    }
-
-    if (user.verified) {
-        const error = new Error("Account is already verified.");
-        error.statusCode = 400;
-        throw error;
-    }
-
-    if (isLocked(user.emailOtpLockedUntil)) throw lockedError(user.emailOtpLockedUntil);
+    if (!user || !credentials) throw httpError("User not found.", 404);
+    if (user.verified) throw httpError("Account is already verified.", 400);
+    if (isLocked(credentials.emailOtpLockedUntil)) throw lockedError(credentials.emailOtpLockedUntil);
 
     const otp = generateOtp();
-    user.emailOtp = otp;
-    user.emailOtpExpires = new Date(Date.now() + 10 * 60 * 1000);
-    user.emailOtpAttempts = 0;
-    await user.save();
+    credentials.emailOtp = otp;
+    credentials.emailOtpExpires = new Date(Date.now() + 10 * 60 * 1000);
+    credentials.emailOtpAttempts = 0;
+    await credentials.save();
     await sendOtpEmail(email, otp);
 
     return res.status(200).json({
@@ -272,636 +266,373 @@ exports.resendOtp = async (req, res) => {
     });
 };
 
+// Login with an email that has no account: same checks as sign-up, then the sign-up code is emailed
+async function createAccountFromLogin(res, email, password) {
+    await assertRealEmail(email);
+    await validatePassword(password);
 
+    const otp = generateOtp();
+    const user = await User.create({ email, status: "active", verified: false });
+
+    try {
+        await UserCredentials.create({
+            userId: user._id,
+            username: await generateUniqueUsername(email),
+            password: await bcrypt.hash(password, 10),
+            provider: "local",
+            role: "adopter",
+            emailOtp: otp,
+            emailOtpExpires: new Date(Date.now() + 10 * 60 * 1000),
+            emailOtpAttempts: 0,
+        });
+    } catch (error) {
+        await User.deleteOne({ _id: user._id });
+        throw error;
+    }
+
+    await sendOtpEmail(email, otp);
+
+    return res.status(201).json({
+        success: true,
+        message: "We made you an account. Enter the code we emailed to finish.",
+        accountCreated: true,
+        requiresOtp: true,
+        email,
+    });
+}
+
+// POST /api/auth/email/login  { login: username or email, password }
+// An email with no account creates one, so people never have to find the sign-up page.
 exports.emailLogin = async (req, res) => {
-    const email = String(req.body.email || "").trim().toLowerCase();
     const password = String(req.body.password || "");
 
     const settings = await getGlobalSettings();
     const { maxLoginAttempts, lockoutMinutes } = settings.security;
 
-    const user = await User.findOne({ email }).select(
-        "+password " +
-        "+loginOtp " +
-        "+loginOtpExpires " +
-        "+loginOtpAttempts " +
-        "+loginOtpLockedUntil " +
-        "+passwordLoginAttempts " +
-        "+passwordLoginLockedUntil"
-    );
+    const login = String(req.body.login || "").trim().toLowerCase();
+    const { user, credentials } = await findAccountByLogin(login, `${PASSWORD_LOGIN_FIELDS} ${LOGIN_OTP_FIELDS}`);
 
-    if (!user) {
-        const error = new Error("Invalid email or password.");
-        error.statusCode = 401;
-        throw error;
+    // No account for this email yet: make one instead of failing (names are added later in Settings)
+    if (!user && login.includes("@")) return createAccountFromLogin(res, login, password);
+
+    if (!user || !credentials) throw httpError(INVALID_LOGIN_MESSAGE, 401);
+
+    if (credentials.provider === "google" && !credentials.password) {
+        throw httpError("This account uses Google Sign-In.", 400);
     }
 
-    if (user.provider === "google" && !user.password) {
-        const error = new Error("This account uses Google Sign-In.");
-        error.statusCode = 400;
-        throw error;
+    if (isLocked(credentials.passwordLoginLockedUntil)) {
+        throw httpError("Too many failed login attempts. Please try again later.", 429);
     }
 
-    if (
-        user.passwordLoginLockedUntil &&
-        user.passwordLoginLockedUntil > new Date()
-    ) {
-        const error = new Error(
-            "Too many failed login attempts. Please try again later."
-        );
-        error.statusCode = 429;
-        throw error;
+    if (credentials.passwordLoginLockedUntil) {
+        credentials.passwordLoginLockedUntil = null;
+        credentials.passwordLoginAttempts = 0;
     }
 
-    if (
-        user.passwordLoginLockedUntil &&
-        user.passwordLoginLockedUntil <= new Date()
-    ) {
-        user.passwordLoginLockedUntil = null;
-        user.passwordLoginAttempts = 0;
-    }
-
-    const passwordMatches = await bcrypt.compare(
-        password,
-        user.password || ""
-    );
+    const passwordMatches = await bcrypt.compare(password, credentials.password || "");
 
     if (!passwordMatches) {
-        user.passwordLoginAttempts =
-            (user.passwordLoginAttempts || 0) + 1;
+        credentials.passwordLoginAttempts = (credentials.passwordLoginAttempts || 0) + 1;
 
-        if (user.passwordLoginAttempts >= maxLoginAttempts) {
-            user.passwordLoginLockedUntil = new Date(
-                Date.now() + lockoutMinutes * 60 * 1000
-            );
+        if (credentials.passwordLoginAttempts >= maxLoginAttempts) {
+            credentials.passwordLoginLockedUntil = new Date(Date.now() + lockoutMinutes * 60 * 1000);
         }
 
-        await user.save();
+        await credentials.save();
 
-        const error = new Error(
-            user.passwordLoginLockedUntil
+        throw httpError(
+            credentials.passwordLoginLockedUntil
                 ? "Too many failed login attempts. Your account is temporarily locked."
-                : "Invalid email or password."
+                : INVALID_LOGIN_MESSAGE,
+            credentials.passwordLoginLockedUntil ? 429 : 401
         );
-
-        error.statusCode = user.passwordLoginLockedUntil ? 429 : 401;
-        throw error;
     }
 
     if (!user.verified) {
-        const error = new Error(
-            "Please verify your email OTP before logging in."
-        );
-        error.statusCode = 403;
+        const error = httpError("Please verify your email OTP before logging in.", 403);
         error.needsVerification = true;
         error.email = user.email;
         throw error;
     }
 
-    if (user.status === "disabled") {
-        const error = new Error("This account has been deactivated. Contact the shelter staff if you think this is a mistake.");
-        error.statusCode = 403;
-        throw error;
-    }
+    if (user.status === "disabled") throw httpError(DEACTIVATED_MESSAGE, 403);
 
-    user.passwordLoginAttempts = 0;
-    user.passwordLoginLockedUntil = null;
+    credentials.passwordLoginAttempts = 0;
+    credentials.passwordLoginLockedUntil = null;
 
     // Locked after too many wrong codes: logging in again must not hand out a fresh code
-    if (isLocked(user.loginOtpLockedUntil)) {
-        await user.save();
-        throw lockedError(user.loginOtpLockedUntil);
+    if (isLocked(credentials.loginOtpLockedUntil)) {
+        await credentials.save();
+        throw lockedError(credentials.loginOtpLockedUntil);
     }
 
-    const loginOtp = generateOtp();
-
-    user.loginOtp = loginOtp;
-    user.loginOtpExpires = new Date(Date.now() + 10 * 60 * 1000);
-    user.loginOtpAttempts = 0;
-    user.loginOtpLockedUntil = null;
-
-    const trustedToken = req.cookies?.[COOKIE_NAME];
-
-    const trusted = await isTrustedDevice(user, trustedToken);
-
-    if (trusted) {
-        await user.save();
-
-        const token = generateToken(
-            user,
-            settings.security.sessionTimeoutMinutes
-        );
-
-        return res.status(200).json({
-            success: true,
-            message: "Login successful.",
+    if (await isTrustedDevice(credentials, req.cookies?.[COOKIE_NAME])) {
+        await credentials.save();
+        return signedInResponse(res, user, credentials, "Login successful.", {
             requiresOtp: false,
             trustedDevice: true,
-            token,
-            user: cleanUser(user),
         });
     }
 
-    await user.save();
+    const loginOtp = generateOtp();
+    credentials.loginOtp = loginOtp;
+    credentials.loginOtpExpires = new Date(Date.now() + 10 * 60 * 1000);
+    credentials.loginOtpAttempts = 0;
+    credentials.loginOtpLockedUntil = null;
+    await credentials.save();
     await sendOtpEmail(user.email, loginOtp);
 
+    // The code step needs the email even when the person typed their username
     return res.status(200).json({
         success: true,
         message: "Login successful.",
-        requiresOtp: true,
-        user: cleanUser(user),
-    });
-};
-
-
-
-exports.verifyLoginOtp = async (req, res) => {
-    const email = String(req.body.email || "").trim().toLowerCase();
-    const otp = String(req.body.otp || "").trim();
-
-    if (!email || !otp) {
-        const error = new Error("Email and OTP are required.");
-        error.statusCode = 400;
-        throw error;
-    }
-
-    const settings = await getGlobalSettings();
-    const { maxLoginAttempts, lockoutMinutes, sessionTimeoutMinutes } =
-        settings.security;
-
-    const user = await User.findOne({ email }).select(
-        "+loginOtp " +
-        "+loginOtpExpires " +
-        "+loginOtpAttempts " +
-        "+loginOtpLockedUntil"
-    );
-
-    if (!user) {
-        const error = new Error("Invalid OTP.");
-        error.statusCode = 401;
-        throw error;
-    }
-
-    if (isLocked(user.loginOtpLockedUntil)) throw lockedError(user.loginOtpLockedUntil);
-
-    if (
-        user.loginOtpLockedUntil &&
-        user.loginOtpLockedUntil <= new Date()
-    ) {
-        user.loginOtpLockedUntil = null;
-        user.loginOtpAttempts = 0;
-    }
-
-    if (!user.loginOtp || !user.loginOtpExpires) {
-        const error = new Error(
-            "No active login OTP found. Please log in again."
-        );
-        error.statusCode = 400;
-        throw error;
-    }
-
-    if (user.loginOtpExpires < new Date()) {
-        user.loginOtp = "";
-        user.loginOtpExpires = null;
-        user.loginOtpAttempts = 0;
-        user.loginOtpLockedUntil = null;
-
-        await user.save();
-
-        const error = new Error(
-            "Login OTP has expired. Please log in again."
-        );
-        error.statusCode = 400;
-        throw error;
-    }
-
-    if (user.loginOtp !== otp) {
-        user.loginOtpAttempts = (user.loginOtpAttempts || 0) + 1;
-
-        if (user.loginOtpAttempts >= maxLoginAttempts) {
-            user.loginOtp = "";
-            user.loginOtpExpires = null;
-            user.loginOtpLockedUntil = new Date(
-                Date.now() + lockoutMinutes * 60 * 1000
-            );
-
-            await user.save();
-            throw lockedError(user.loginOtpLockedUntil);
-        }
-
-        await user.save();
-
-        const remainingAttempts =
-            maxLoginAttempts - user.loginOtpAttempts;
-
-        const error = new Error(`Invalid OTP. ${triesLeftText(remainingAttempts)}`);
-        error.statusCode = 401;
-        throw error;
-    }
-
-    user.loginOtp = "";
-    user.loginOtpExpires = null;
-    user.loginOtpAttempts = 0;
-    user.loginOtpLockedUntil = null;
-
-    await user.save();
-
-    await registerTrustedDevice(user, req, res);
-
-    const token = generateToken(
-        user,
-        sessionTimeoutMinutes
-    );
-
-    return res.status(200).json({
-        success: true,
-        message: "Login successful.",
-        trustedDevice: true,
-        token,
-        user: cleanUser(user),
-    });
-};
-
-exports.forgotPassword = async (req, res) => {
-    const email = String(
-        req.body.email || ""
-    ).trim().toLowerCase();
-
-    if (!email) {
-        const e = new Error("Email is required.");
-        e.statusCode = 400;
-        throw e;
-    }
-
-    const user = await User.findOne({ email }).select(
-        "+passwordResetToken +passwordResetExpires +passwordResetLockedUntil"
-    );
-
-    if (user && isLocked(user.passwordResetLockedUntil)) throw lockedError(user.passwordResetLockedUntil);
-
-    if (!user) {
-        return res.status(200).json({
-            success: true,
-            message:
-                "If an account is associated with this email, password reset instructions have been sent.",
-        });
-    }
-
-    if (user.provider === "google" && !user.password) {
-        return res.status(200).json({
-            success: true,
-            message:
-                "If an account is associated with this email, password reset instructions have been sent.",
-        });
-    }
-
-    // Generate a 6-digit password reset OTP
-    const resetOtp = String(
-        Math.floor(
-            100000 + Math.random() * 900000
-        )
-    );
-
-    user.passwordResetToken = resetOtp;
-
-    user.passwordResetExpires = new Date(
-        Date.now() + 15 * 60 * 1000
-    );
-    user.passwordResetAttempts = 0;
-
-    await user.save();
-
-    await sendPasswordResetEmail(
-        user.email,
-        resetOtp
-    );
-
-    return res.status(200).json({
-        success: true,
-        message:
-            "If an account is associated with this email, password reset instructions have been sent.",
-    });
-};
-
-exports.resetPassword = async (req, res) => {
-    const otp = String(
-        req.body.otp || ""
-    ).trim();
-
-    const password = String(
-        req.body.password || ""
-    );
-
-    const confirmPassword = String(
-        req.body.confirmPassword || ""
-    );
-
-    if (!otp) {
-        const e = new Error(
-            "Password reset OTP is required."
-        );
-        e.statusCode = 400;
-        throw e;
-    }
-
-    if (!password) {
-        const e = new Error(
-            "Password is required."
-        );
-        e.statusCode = 400;
-        throw e;
-    }
-
-    if (!confirmPassword) {
-        const e = new Error(
-            "Please confirm your password."
-        );
-        e.statusCode = 400;
-        throw e;
-    }
-
-    if (password !== confirmPassword) {
-        const e = new Error(
-            "Passwords do not match."
-        );
-        e.statusCode = 400;
-        throw e;
-    }
-
-    await validatePassword(password);
-
-    // The code is checked against this email's account only, and wrong codes count toward the lock
-    const email = String(req.body.email || "").trim().toLowerCase();
-    if (!email) {
-        const e = new Error("Email is required.");
-        e.statusCode = 400;
-        throw e;
-    }
-
-    const user = await User.findOne({ email }).select(
-        "+password " +
-        "+passwordResetToken " +
-        "+passwordResetExpires " +
-        "+passwordResetAttempts " +
-        "+passwordResetLockedUntil"
-    );
-
-    if (user && isLocked(user.passwordResetLockedUntil)) throw lockedError(user.passwordResetLockedUntil);
-
-    const hasLiveCode = Boolean(user?.passwordResetToken && user.passwordResetExpires > new Date());
-    if (!hasLiveCode) {
-        const e = new Error("Invalid or expired password reset OTP.");
-        e.statusCode = 400;
-        throw e;
-    }
-
-    if (user.passwordResetToken !== otp) {
-        const { maxLoginAttempts, lockoutMinutes } = (await getGlobalSettings()).security;
-        user.passwordResetAttempts = (user.passwordResetAttempts || 0) + 1;
-
-        if (user.passwordResetAttempts >= maxLoginAttempts) {
-            user.passwordResetToken = "";
-            user.passwordResetExpires = null;
-            user.passwordResetLockedUntil = new Date(Date.now() + lockoutMinutes * 60 * 1000);
-            await user.save();
-            throw lockedError(user.passwordResetLockedUntil);
-        }
-
-        await user.save();
-        const e = new Error(`Invalid or expired password reset OTP. ${triesLeftText(maxLoginAttempts - user.passwordResetAttempts)}`);
-        e.statusCode = 400;
-        throw e;
-    }
-
-    user.password = await bcrypt.hash(
-        password,
-        10
-    );
-
-    user.provider = "local";
-    user.verified = true;
-
-    user.passwordResetToken = "";
-    user.passwordResetExpires = null;
-    user.passwordResetAttempts = 0;
-    user.passwordResetLockedUntil = null;
-
-    user.loginOtp = "";
-    user.loginOtpExpires = null;
-    user.loginOtpAttempts = 0;
-    user.loginOtpLockedUntil = null;
-
-    await user.save();
-
-    return res.status(200).json({
-        success: true,
-        message:
-            "Password reset successfully. You can now login.",
-    });
-};
-
-exports.googleSignup = async (req, res) => {
-    const firebaseUser = req.firebaseUser;
-
-    if (!firebaseUser) {
-        const error = new Error("Firebase authentication information is missing");
-        error.statusCode = 401;
-        throw error;
-    }
-
-    const firebaseUid = firebaseUser.uid;
-    const email = String(firebaseUser.email || "").trim().toLowerCase();
-    const name = String(firebaseUser.name || "").trim();
-    const profileImage = String(firebaseUser.picture || "").trim();
-
-    if (!firebaseUid || !email) {
-        const error = new Error("Required Google account information is missing.");
-        error.statusCode = 400;
-        throw error;
-    }
-
-    const existingUser = await User.findOne({
-        $or: [
-            { firebaseUid },
-            { email },
-        ],
-    });
-
-    if (existingUser) {
-        const error = new Error("Account already registered. Please log in.");
-        error.statusCode = 409;
-        throw error;
-    }
-
-    const user = await User.create({
-        firebaseUid,
-        email,
-        name,
-        profileImage,
-        provider: "google",
-        role: "adopter",
-        status: "active",
-    });
-
-    const settings = await getGlobalSettings();
-
-    const token = generateToken(
-        user,
-        settings.security.sessionTimeoutMinutes
-    );
-
-    return res.status(200).json({
-        success: true,
-        message: "Signup successful",
-        token,
-        user: cleanUser(user),
-    });
-};
-
-exports.googleLogin = async (req, res) => {
-    const firebaseUser = req.firebaseUser;
-
-    if (!firebaseUser) {
-        const error = new Error("Firebase authentication information is missing");
-        error.statusCode = 401;
-        throw error;
-    }
-
-    const firebaseUid = firebaseUser.uid;
-    const email = String(firebaseUser.email || "").trim().toLowerCase();
-
-    if (!firebaseUid || !email) {
-        const error = new Error("Required Google account information is missing.");
-        error.statusCode = 400;
-        throw error;
-    }
-
-    const user = await User.findOne({
-        $or: [
-            { firebaseUid },
-            { email },
-        ],
-    }).select("+loginOtpLockedUntil");
-
-    if (!user) {
-        const error = new Error("You don't have an account with RescueBase. Please sign up first.");
-        error.statusCode = 404;
-        throw error;
-    }
-
-    if (user.status == "disabled") {
-        const error = new Error("This account has been deactivated. Contact the shelter staff if you think this is a mistake.");
-        error.statusCode = 403;
-        throw error;
-    }
-
-    const trustedToken = req.cookies?.[COOKIE_NAME];
-
-    const trusted = await isTrustedDevice(user, trustedToken);
-
-    if (trusted) {
-        const settings = await getGlobalSettings();
-
-        const token = generateToken(
-            user,
-            settings.security.sessionTimeoutMinutes
-        );
-
-        return res.status(200).json({
-            success: true,
-            message: "Login successful.",
-            requiresOtp: false,
-            trustedDevice: true,
-            token,
-            user: cleanUser(user),
-        });
-    }
-
-    if (isLocked(user.loginOtpLockedUntil)) throw lockedError(user.loginOtpLockedUntil);
-
-    const loginOtp = generateOtp();
-
-    user.loginOtp = loginOtp;
-
-    user.loginOtpExpires = new Date(
-        Date.now() + 10 * 60 * 1000
-    );
-
-    user.loginOtpAttempts = 0;
-    user.loginOtpLockedUntil = null;
-
-    await user.save();
-
-    await sendOtpEmail(
-        user.email,
-        loginOtp
-    );
-
-    return res.status(200).json({
-        success: true,
-        message:
-            "A verification code has been sent to your email.",
         requiresOtp: true,
         email: user.email,
     });
 };
 
-exports.adminCreateUser = async (req, res) => {
-    const username = String(req.body.username || "").trim();
-    const email = String(req.body.email || "").trim().toLowerCase();
-    const password = String(req.body.password || "");
-    const role = String(req.body.role || "adopter").trim();
+exports.verifyLoginOtp = async (req, res) => {
+    const email = cleanEmail(req.body.email);
+    const otp = String(req.body.otp || "").trim();
 
-    const allowedRoles = [
-        "admin",
-        "adopter",
-        "foster",
-        "volunteer",
-        "staff",
-    ];
+    if (!email || !otp) throw httpError("Email and OTP are required.", 400);
 
-    if (!username || !email || !password) {
-        const error = new Error(
-            "Username, email, and password are required."
-        );
-        error.statusCode = 400;
-        throw error;
+    const { maxLoginAttempts, lockoutMinutes } = (await getGlobalSettings()).security;
+
+    const { user, credentials } = await findAccountByEmail(email, LOGIN_OTP_FIELDS);
+
+    if (!user || !credentials) throw httpError("Invalid OTP.", 401);
+
+    if (isLocked(credentials.loginOtpLockedUntil)) throw lockedError(credentials.loginOtpLockedUntil);
+
+    if (credentials.loginOtpLockedUntil) {
+        credentials.loginOtpLockedUntil = null;
+        credentials.loginOtpAttempts = 0;
     }
+
+    if (!credentials.loginOtp || !credentials.loginOtpExpires) {
+        throw httpError("No active login OTP found. Please log in again.", 400);
+    }
+
+    if (credentials.loginOtpExpires < new Date()) {
+        credentials.loginOtp = "";
+        credentials.loginOtpExpires = null;
+        credentials.loginOtpAttempts = 0;
+        credentials.loginOtpLockedUntil = null;
+        await credentials.save();
+        throw httpError("Login OTP has expired. Please log in again.", 400);
+    }
+
+    if (credentials.loginOtp !== otp) {
+        credentials.loginOtpAttempts = (credentials.loginOtpAttempts || 0) + 1;
+
+        if (credentials.loginOtpAttempts >= maxLoginAttempts) {
+            credentials.loginOtp = "";
+            credentials.loginOtpExpires = null;
+            credentials.loginOtpLockedUntil = new Date(Date.now() + lockoutMinutes * 60 * 1000);
+            await credentials.save();
+            throw lockedError(credentials.loginOtpLockedUntil);
+        }
+
+        await credentials.save();
+        throw httpError(`Invalid OTP. ${triesLeftText(maxLoginAttempts - credentials.loginOtpAttempts)}`, 401);
+    }
+
+    credentials.loginOtp = "";
+    credentials.loginOtpExpires = null;
+    credentials.loginOtpAttempts = 0;
+    credentials.loginOtpLockedUntil = null;
+
+    await registerTrustedDevice(credentials, req, res);
+
+    return signedInResponse(res, user, credentials, "Login successful.", { trustedDevice: true });
+};
+
+exports.forgotPassword = async (req, res) => {
+    const email = cleanEmail(req.body.email);
+
+    if (!email) throw httpError("Email is required.", 400);
+
+    const { user, credentials } = await findAccountByEmail(email, `+password ${RESET_FIELDS}`);
+
+    if (credentials && isLocked(credentials.passwordResetLockedUntil)) {
+        throw lockedError(credentials.passwordResetLockedUntil);
+    }
+
+    const isGoogleOnly = credentials?.provider === "google" && !credentials.password;
+
+    if (!user || !credentials || isGoogleOnly) {
+        return res.status(200).json({ success: true, message: RESET_SENT_MESSAGE });
+    }
+
+    const resetOtp = generateOtp();
+
+    credentials.passwordResetToken = resetOtp;
+    credentials.passwordResetExpires = new Date(Date.now() + 15 * 60 * 1000);
+    credentials.passwordResetAttempts = 0;
+    await credentials.save();
+
+    await sendPasswordResetEmail(user.email, resetOtp);
+
+    return res.status(200).json({ success: true, message: RESET_SENT_MESSAGE });
+};
+
+exports.resetPassword = async (req, res) => {
+    const otp = String(req.body.otp || "").trim();
+    const password = String(req.body.password || "");
+    const confirmPassword = String(req.body.confirmPassword || "");
+
+    if (!otp) throw httpError("Password reset OTP is required.", 400);
+    if (!password) throw httpError("Password is required.", 400);
+    if (!confirmPassword) throw httpError("Please confirm your password.", 400);
+    if (password !== confirmPassword) throw httpError("Passwords do not match.", 400);
 
     await validatePassword(password);
 
-    if (!allowedRoles.includes(role)) {
-        const error = new Error("Invalid user role.");
-        error.statusCode = 400;
-        throw error;
+    // The code is checked against this email's account only, and wrong codes count toward the lock
+    const email = cleanEmail(req.body.email);
+    if (!email) throw httpError("Email is required.", 400);
+
+    const { user, credentials } = await findAccountByEmail(email, `+password ${RESET_FIELDS} ${LOGIN_OTP_FIELDS}`);
+
+    if (credentials && isLocked(credentials.passwordResetLockedUntil)) {
+        throw lockedError(credentials.passwordResetLockedUntil);
     }
 
-    const existingUser = await User.findOne({ email });
+    const hasLiveCode = Boolean(credentials?.passwordResetToken && credentials.passwordResetExpires > new Date());
+    if (!user || !hasLiveCode) throw httpError("Invalid or expired password reset OTP.", 400);
 
-    if (existingUser) {
-        const error = new Error(
-            "An account with this email already exists."
+    if (credentials.passwordResetToken !== otp) {
+        const { maxLoginAttempts, lockoutMinutes } = (await getGlobalSettings()).security;
+        credentials.passwordResetAttempts = (credentials.passwordResetAttempts || 0) + 1;
+
+        if (credentials.passwordResetAttempts >= maxLoginAttempts) {
+            credentials.passwordResetToken = "";
+            credentials.passwordResetExpires = null;
+            credentials.passwordResetLockedUntil = new Date(Date.now() + lockoutMinutes * 60 * 1000);
+            await credentials.save();
+            throw lockedError(credentials.passwordResetLockedUntil);
+        }
+
+        await credentials.save();
+        throw httpError(
+            `Invalid or expired password reset OTP. ${triesLeftText(maxLoginAttempts - credentials.passwordResetAttempts)}`,
+            400
         );
-        error.statusCode = 409;
-        throw error;
     }
 
-    const hashedPassword = await bcrypt.hash(password, 10);
+    credentials.password = await bcrypt.hash(password, 10);
+    credentials.provider = "local";
 
+    credentials.passwordResetToken = "";
+    credentials.passwordResetExpires = null;
+    credentials.passwordResetAttempts = 0;
+    credentials.passwordResetLockedUntil = null;
+
+    credentials.loginOtp = "";
+    credentials.loginOtpExpires = null;
+    credentials.loginOtpAttempts = 0;
+    credentials.loginOtpLockedUntil = null;
+    await credentials.save();
+
+    user.verified = true;
+    await user.save();
+
+    return res.status(200).json({
+        success: true,
+        message: "Password reset successfully. You can now login.",
+    });
+};
+
+function readFirebaseUser(req) {
+    const firebaseUser = req.firebaseUser;
+    if (!firebaseUser) throw httpError("Firebase authentication information is missing", 401);
+
+    const firebaseUid = firebaseUser.uid;
+    const email = cleanEmail(firebaseUser.email);
+    if (!firebaseUid || !email) throw httpError("Required Google account information is missing.", 400);
+
+    return { firebaseUser, firebaseUid, email };
+}
+
+async function findAccountByGoogle(firebaseUid, email, hiddenFields = "") {
+    const credentialsByUid = await findCredentials({ firebaseUid }, hiddenFields);
+    if (credentialsByUid) {
+        return { user: await User.findById(credentialsByUid.userId), credentials: credentialsByUid };
+    }
+    return findAccountByEmail(email, hiddenFields);
+}
+
+async function createGoogleAccount(res, firebaseUser, firebaseUid, email) {
+    const fullName = String(firebaseUser.name || "").trim();
     const user = await User.create({
-        username,
-        name: username,
+        ...splitFullName(fullName),
+        name: fullName,
         email,
-        password: hashedPassword,
-        provider: "local",
-        role,
+        profileImage: String(firebaseUser.picture || "").trim(),
         status: "active",
-        verified: true,
     });
 
-    return res.status(201).json({
+    let credentials;
+    try {
+        credentials = await UserCredentials.create({
+            userId: user._id,
+            username: await generateUniqueUsername(email),
+            firebaseUid,
+            provider: "google",
+            role: "adopter",
+        });
+    } catch (error) {
+        await User.deleteOne({ _id: user._id });
+        throw error;
+    }
+
+    return signedInResponse(res, user, credentials, "Signup successful");
+}
+
+exports.googleSignup = async (req, res) => {
+    const { firebaseUser, firebaseUid, email } = readFirebaseUser(req);
+
+    const { user: existingUser } = await findAccountByGoogle(firebaseUid, email);
+    if (existingUser) throw httpError("Account already registered. Please log in.", 409);
+
+    return createGoogleAccount(res, firebaseUser, firebaseUid, email);
+};
+
+exports.googleLogin = async (req, res) => {
+    const { firebaseUser, firebaseUid, email } = readFirebaseUser(req);
+
+    const { user, credentials } = await findAccountByGoogle(firebaseUid, email, LOGIN_OTP_FIELDS);
+
+    // First Google login makes the account (Google already proved the email)
+    if (!user) return createGoogleAccount(res, firebaseUser, firebaseUid, email);
+    if (!credentials) throw httpError("This account can't sign in. Contact the shelter staff.", 409);
+
+    if (user.status === "disabled") throw httpError(DEACTIVATED_MESSAGE, 403);
+
+    if (await isTrustedDevice(credentials, req.cookies?.[COOKIE_NAME])) {
+        return signedInResponse(res, user, credentials, "Login successful.", {
+            requiresOtp: false,
+            trustedDevice: true,
+        });
+    }
+
+    if (isLocked(credentials.loginOtpLockedUntil)) throw lockedError(credentials.loginOtpLockedUntil);
+
+    const loginOtp = generateOtp();
+    credentials.loginOtp = loginOtp;
+    credentials.loginOtpExpires = new Date(Date.now() + 10 * 60 * 1000);
+    credentials.loginOtpAttempts = 0;
+    credentials.loginOtpLockedUntil = null;
+    await credentials.save();
+
+    await sendOtpEmail(user.email, loginOtp);
+
+    return res.status(200).json({
         success: true,
-        message: "User created successfully.",
-        user: cleanUser(user),
+        message: "A verification code has been sent to your email.",
+        requiresOtp: true,
+        email: user.email,
     });
 };
