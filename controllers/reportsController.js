@@ -321,7 +321,7 @@ async function getAuthenticatedUser(req) {
     }
 
     const user = await User.findById(userId).select(
-        "_id name username email role"
+        "_id name email"
     );
 
     if (!user) {

@@ -1,6 +1,7 @@
 
 const mongoose = require("mongoose");
 const ActivityLog = require("../models/ActivityLog");
+const { attachCredentials } = require("../utils/userAccounts");
 
 exports.getActivityLogs = async (req, res) => {
     const userId = String(req.query.userId || "").trim();
@@ -96,7 +97,7 @@ exports.getActivityLogs = async (req, res) => {
 
     const [logs, matching, total, today, week, weekUsers, types] = await Promise.all([
         ActivityLog.find(filter)
-            .populate("user", "username name email role")
+            .populate("user", "name email")
             .sort({ activityDate: -1 })
             .skip(skip)
             .limit(limit)
@@ -108,6 +109,8 @@ exports.getActivityLogs = async (req, res) => {
         ActivityLog.distinct("user", { ...scope, activityDate: { $gte: weekAgo } }),
         ActivityLog.distinct("activityType", scope),
     ]);
+
+    await attachCredentials(logs.map((log) => log.user));
 
     return res.status(200).json({
         success: true,

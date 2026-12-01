@@ -16,6 +16,7 @@ for (const name of Object.keys(emailService)) {
 }
 
 const User = require("../../models/User");
+const UserCredentials = require("../../models/UserCredentials");
 const GlobalSettings = require("../../models/GlobalSettings");
 const generateToken = require("../../utils/generateToken");
 const errorHandler = require("../../middleware/errorHandler");
@@ -59,10 +60,14 @@ function fakeDocument(fields = {}) {
             this.savedTimes += 1;
             return this;
         },
+        set(values) { Object.assign(this, values); return this; },
+        async validate() {},
         toObject() {
             const copy = { ...this };
             delete copy.savedTimes;
             delete copy.save;
+            delete copy.set;
+            delete copy.validate;
             delete copy.toObject;
             return copy;
         },
@@ -109,6 +114,7 @@ function makeResponse() {
 
 // Calls a controller function directly. Thrown errors become { status, body } like errorHandler does.
 async function callHandler(handler, req = {}) {
+    stubUnmockedCredentials();
     const res = makeResponse();
     req.body = req.body || {};
     req.params = req.params || {};
@@ -124,6 +130,21 @@ async function callHandler(handler, req = {}) {
     return { status: res.statusCode, body: res.body, res };
 }
 
+// Login data (role, username, password, codes) lives in UserCredentials. Any lookup a test didn't
+// stub answers "nothing found", so no test waits on a database that isn't there.
+const EMPTY_CREDENTIAL_ANSWERS = {
+    find: () => query([]),
+    findOne: () => query(null),
+    exists: () => query(null),
+    updateOne: () => query({ modifiedCount: 0 }),
+    countDocuments: () => query(0),
+};
+function stubUnmockedCredentials() {
+    for (const [name, answer] of Object.entries(EMPTY_CREDENTIAL_ANSWERS)) {
+        if (!UserCredentials[name].mock) mock.method(UserCredentials, name, answer);
+    }
+}
+
 // Signs in a test user: stubs User.findById (used by verifyToken) and returns a Bearer header.
 function authAs(role, overrides = {}) {
     const account = {
@@ -134,7 +155,7 @@ function authAs(role, overrides = {}) {
         username: overrides.username || `${role}-test`,
         status: overrides.status || "active",
     };
-    const token = generateToken(account, 60);
+    const token = generateToken(account, role, 60);
     return { account, header: `Bearer ${token}` };
 }
 
@@ -211,7 +232,19 @@ async function callRoute(router, method, url, options = {}) {
             }
             return previousFindById.apply(User, args);
         });
+        // verifyToken also reads the role from UserCredentials; same first-call rule
+        stubUnmockedCredentials();
+        const previousCredentialsFindOne = UserCredentials.findOne;
+        let credentialsLookupDone = false;
+        mock.method(UserCredentials, "findOne", (...args) => {
+            if (!credentialsLookupDone) {
+                credentialsLookupDone = true;
+                return query({ userId: account._id, role: account.role, username: account.username });
+            }
+            return previousCredentialsFindOne.apply(UserCredentials, args);
+        });
     }
+    stubUnmockedCredentials();
     if (options.settings !== false) stubSettings(options.settings);
     if (options.firebaseUser) req.firebaseUser = options.firebaseUser;
 

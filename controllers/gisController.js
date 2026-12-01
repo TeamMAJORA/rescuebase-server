@@ -99,7 +99,7 @@ exports.createLocation = async (req, res) => {
     const user = await User.findById(
         userId
     ).select(
-        "_id name username email role"
+        "_id name username email"
     );
 
     if (!user) {
@@ -178,7 +178,7 @@ exports.createStraySighting = async (req, res) => {
         throw e;
     }
 
-    const user = await User.findById(userId).select("_id name username email role");
+    const user = await User.findById(userId).select("_id name email");
 
     if (!user) {
         const e = new Error("Auth user account was not found.");
@@ -288,7 +288,6 @@ exports.getAllLocations = async (
         await GISLocation.find(
             filter
         )
-            .populate("createdBy", "role")
             .lean();
     const lostFoundPins = (await loadLostFoundMapPins()).filter((pin) =>
         Object.entries(filter).every(([field, value]) => pin[field] === value)

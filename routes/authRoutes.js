@@ -6,7 +6,7 @@ const validateRequest = require("../middleware/validateRequest");
 const verifyFirebaseToken = require("../middleware/verifyFirebaseToken")
 
 router.post("/email/signup",
-    validateRequest(["username", "email", "password", "confirmPassword"]),
+    validateRequest(["firstName", "lastName", "username", "email", "password", "confirmPassword"]),
     asyncHandler(authController.emailSignup)
 );
 
@@ -33,7 +33,7 @@ router.post("/email/resend-otp",
 );
 
 router.post("/email/login",
-    validateRequest(["email", "password"]),
+    validateRequest(["login", "password"]),
     asyncHandler(authController.emailLogin)
 );
 

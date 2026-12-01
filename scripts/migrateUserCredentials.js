@@ -1,8 +1,9 @@
 // One-time move of login data from users into usercredentials,
 // and split of the old "name" into firstName / lastName.
 // Run once after updating: node scripts/migrateUserCredentials.js
+// Run it BEFORE starting the updated server: the new code reads login data only from usercredentials.
 // Safe to run again: users that already have credentials are skipped.
-// Old fields stay on users until the code no longer reads them.
+// Moved fields (password, role, codes...) are then removed from users.
 
 const dotenv = require("dotenv");
 const mongoose = require("mongoose");
@@ -10,14 +11,15 @@ const UserCredentials = require("../models/UserCredentials");
 
 dotenv.config();
 
-const CREDENTIAL_FIELDS = [
-    "password", "role", "provider", "firebaseUid",
+const MOVED_FIELDS = [
+    "username", "password", "role", "provider", "firebaseUid",
     "emailOtp", "emailOtpExpires", "emailOtpAttempts", "emailOtpLockedUntil",
     "loginOtp", "loginOtpExpires", "loginOtpAttempts", "loginOtpLockedUntil",
     "passwordResetToken", "passwordResetExpires", "passwordResetAttempts", "passwordResetLockedUntil",
     "passwordLoginAttempts", "passwordLoginLockedUntil",
     "trustedDevices",
 ];
+const CREDENTIAL_FIELDS = MOVED_FIELDS.filter((field) => field !== "username");
 
 // First word becomes firstName, the rest lastName ("Juan dela Cruz" -> "Juan" / "dela Cruz").
 // Two-word first names ("Maria Clara Santos") need fixing by hand afterwards.
@@ -26,7 +28,12 @@ function splitFullName(fullName) {
     return { firstName: words[0] || "", lastName: words.slice(1).join(" ") };
 }
 
+// Keeps a username the person already picked in their profile; otherwise builds one from the email.
+// (Sign-up used to save the full name as username, so those fail the pattern and get rebuilt.)
 function makeBaseUsername(user) {
+    const existing = String(user.username || "").trim().toLowerCase();
+    if (/^[a-z0-9._]{3,30}$/.test(existing)) return existing;
+
     const fromEmail = String(user.email || "").split("@")[0];
     const cleaned = fromEmail.toLowerCase().replace(/[^a-z0-9._]/g, "").slice(0, 26);
     return cleaned.length >= 3 ? cleaned : `user${cleaned}`;
@@ -75,7 +82,11 @@ async function migrateUserCredentials() {
         console.log(`${user.email} -> username "${credentials.username}"`);
     }
 
+    const unsetMovedFields = Object.fromEntries(MOVED_FIELDS.map((field) => [field, ""]));
+    const cleaned = await users.updateMany({}, { $unset: unsetMovedFields });
+
     console.log(`Done. Created ${createdCount}, skipped ${skippedCount} (already migrated).`);
+    console.log(`Removed old login fields from ${cleaned.modifiedCount} user(s).`);
     await mongoose.disconnect();
 }
 

@@ -58,7 +58,7 @@ exports.createNotification = async (req, res) => {
 
     const recipient = await User.findOne({
         email,
-    }).select("_id email role");
+    }).select("_id email");
 
     if (!recipient) {
         const error = new Error(

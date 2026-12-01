@@ -3,6 +3,7 @@ const LostFoundReport = require("../models/LostFoundReport");
 const LedgerEntry = require("../models/LedgerEntry");
 const LostFoundMatch = require("../models/LostFoundMatch");
 const User = require("../models/User");
+const { findUserIdsByRole } = require("../utils/userAccounts");
 const Animal = require("../models/Animal");
 const Notification = require("../models/Notifications");
 const {
@@ -42,7 +43,7 @@ async function notifyUserInApp(email, title, message) {
 // In-app notification + email to every admin and staff account. Never throws.
 async function notifyShelterStaff(title, message) {
     try {
-        const shelterStaff = await User.find({ role: { $in: ["admin", "staff"] } }).select("_id email");
+        const shelterStaff = await User.find({ _id: { $in: await findUserIdsByRole(["admin", "staff"]) } }).select("_id email");
 
         if (shelterStaff.length) {
             await Notification.insertMany(
@@ -208,7 +209,7 @@ async function announceReportToAdopters(report, matchingResult) {
         ].filter(Boolean);
 
         const adopters = await User.find({
-            role: "adopter",
+            _id: { $in: await findUserIdsByRole("adopter") },
             email: { $nin: alreadyNotifiedEmails },
         }).select("_id");
 

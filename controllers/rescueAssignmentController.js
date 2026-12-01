@@ -2,6 +2,7 @@ const mongoose = require("mongoose");
 
 const RescueAssignment = require("../models/RescueAssignment");
 const User = require("../models/User");
+const { findUserIdsByRole } = require("../utils/userAccounts");
 const Animal = require("../models/Animal");
 const Notification = require("../models/Notifications");
 const { sendRescueAssignmentEmail } = require("../services/emailService");
@@ -40,9 +41,8 @@ async function findAssignablePerson(personId) {
     }
 
     const person = await User.findOne({
-        _id: personId,
-        role: { $in: ["volunteer", "staff"] },
-    }).select("_id name username email");
+        _id: { $eq: personId, $in: await findUserIdsByRole(["volunteer", "staff"]) },
+    }).select("_id name email");
 
     if (!person) {
         const e = new Error("Volunteer or staff account was not found.");
@@ -65,7 +65,7 @@ async function emailSafely(email, title, message) {
 
 // An open rescue is shown to every volunteer, so tell them all it's there
 async function announceOpenRescue(assignment) {
-    const volunteers = await User.find({ role: "volunteer" }).select("_id");
+    const volunteers = (await findUserIdsByRole("volunteer")).map((_id) => ({ _id }));
 
     if (!volunteers.length) return;
 
@@ -214,9 +214,9 @@ exports.createAssignment = async (req, res) => {
     }
 
     const creator = await User.findById(creatorId)
-        .select("_id name username email role");
+        .select("_id name email");
 
-    if (!creator || !["admin", "staff"].includes(creator.role)) {
+    if (!creator || !["admin", "staff"].includes(req.user.role)) {
         const e = new Error("Only Admin and Staff can create rescues.");
         e.statusCode = 403;
         throw e;
@@ -329,9 +329,8 @@ exports.claimAssignment = async (req, res) => {
     }
 
     const volunteer = await User.findOne({
-        _id: volunteerId,
-        role: "volunteer",
-    }).select("_id name username email");
+        _id: { $eq: volunteerId, $in: await findUserIdsByRole("volunteer") },
+    }).select("_id name email");
 
     if (!volunteer) {
         const e = new Error("Volunteer account was not found.");

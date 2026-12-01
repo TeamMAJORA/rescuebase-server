@@ -14,7 +14,7 @@ exports.createFeedback = async (req, res) => {
         throw error;
     }
 
-    const user = await User.findById(userId).select("_id name username email role");
+    const user = await User.findById(userId).select("_id name email");
 
     if (!user) {
         const e = new Error("USer account was not found");
@@ -63,7 +63,7 @@ exports.createFeedback = async (req, res) => {
             user.username ||
             "User",
         userEmail: user.email,
-        role: user.role,
+        role: req.user.role,
         rating,
         category,
         message,

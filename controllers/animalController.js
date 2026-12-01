@@ -2,6 +2,7 @@ const mongoose = require("mongoose");
 const { getShelterName } = require("../utils/globalSettings");
 const Animal = require("../models/Animal");
 const User = require("../models/User");
+const { findUserIdsByRole } = require("../utils/userAccounts");
 const Notification = require("../models/Notifications");
 const AdoptionApplication = require("../models/AdoptionApplication");
 const FosterAssignment = require("../models/FosterAssignment");
@@ -16,7 +17,7 @@ const { closeApplicationsForUnavailablePet } = require("../services/applicantNot
 
 async function notifyAdoptersAboutAnimal(animal) {
     const adopters = await User.find({
-        role: "adopter",
+        _id: { $in: await findUserIdsByRole("adopter") },
     }).select("_id email");
 
     if (!adopters.length) {
@@ -83,7 +84,7 @@ exports.createAnimal = async (req, res) => {
     }
 
     const adminUser = await User.findById(adminId).select(
-        "name username email role"
+        "name email"
     );
 
     if (!adminUser) {
@@ -94,7 +95,7 @@ exports.createAnimal = async (req, res) => {
         throw error;
     }
         // Admin and staff entries are approved right awayalso the volunteer entries wait for reviewz
-    const creatorRole = String(adminUser.role || "").toLowerCase();
+    const creatorRole = String(req.user.role || "").toLowerCase();
     const autoApprove = ["admin", "staff"].includes(creatorRole);
 
     const adminName = String(
