@@ -8,6 +8,19 @@ const userSchema = new mongoose.Schema(
             sparse: true,
         },
 
+        firstName: {
+            type: String,
+            default: "",
+            trim: true,
+        },
+
+        lastName: {
+            type: String,
+            default: "",
+            trim: true,
+        },
+
+        // Old full-name field. Removed once all code reads firstName/lastName.
         name: {
             type: String,
             default: "",
@@ -227,5 +240,9 @@ const userSchema = new mongoose.Schema(
     },
     { timestamps: true }
 );
+
+userSchema.virtual("fullName").get(function getFullName() {
+    return [this.firstName, this.lastName].filter(Boolean).join(" ");
+});
 
 module.exports = mongoose.model("User", userSchema);
