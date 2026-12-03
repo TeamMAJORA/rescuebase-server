@@ -122,7 +122,11 @@ exports.emailSignup = async (req, res) => {
         throw lockedError(existingCredentials.emailOtpLockedUntil);
     }
 
-    if (existingUser?.verified) throw httpError("Email is already registered. Please login instead.", 409);
+    // Already has an account: carry on as a log in with the same email and password
+    if (existingUser?.verified) {
+        req.body.login = email;
+        return exports.emailLogin(req, res);
+    }
 
     if (existingCredentials?.provider === "google") {
         throw httpError("This email is already registered with Google Sign-In.", 409);
@@ -310,7 +314,7 @@ exports.emailLogin = async (req, res) => {
     const { maxLoginAttempts, lockoutMinutes } = settings.security;
 
     const login = String(req.body.login || "").trim().toLowerCase();
-    const { user, credentials } = await findAccountByLogin(login, `${PASSWORD_LOGIN_FIELDS} ${LOGIN_OTP_FIELDS}`);
+    const { user, credentials } = await findAccountByLogin(login, `${PASSWORD_LOGIN_FIELDS} ${LOGIN_OTP_FIELDS} ${OTP_FIELDS}`);
 
     // No account for this email yet: make one instead of failing (names are added later in Settings)
     if (!user && login.includes("@")) return createAccountFromLogin(res, login, password);
@@ -318,7 +322,7 @@ exports.emailLogin = async (req, res) => {
     if (!user || !credentials) throw httpError(INVALID_LOGIN_MESSAGE, 401);
 
     if (credentials.provider === "google" && !credentials.password) {
-        throw httpError("This account uses Google Sign-In.", 400);
+        throw httpError("This email signs in with Google. Use Continue with Google.", 400);
     }
 
     if (isLocked(credentials.passwordLoginLockedUntil)) {
@@ -349,11 +353,24 @@ exports.emailLogin = async (req, res) => {
         );
     }
 
+    // Email never confirmed (e.g. the code step was closed): send a fresh code and carry on
     if (!user.verified) {
-        const error = httpError("Please verify your email OTP before logging in.", 403);
-        error.needsVerification = true;
-        error.email = user.email;
-        throw error;
+        if (isLocked(credentials.emailOtpLockedUntil)) throw lockedError(credentials.emailOtpLockedUntil);
+        const otp = generateOtp();
+        credentials.emailOtp = otp;
+        credentials.emailOtpExpires = new Date(Date.now() + 10 * 60 * 1000);
+        credentials.emailOtpAttempts = 0;
+        credentials.passwordLoginAttempts = 0;
+        credentials.passwordLoginLockedUntil = null;
+        await credentials.save();
+        await sendOtpEmail(user.email, otp);
+        return res.status(200).json({
+            success: true,
+            message: "Enter the code we emailed to finish setting up your account.",
+            accountCreated: true,
+            requiresOtp: true,
+            email: user.email,
+        });
     }
 
     if (user.status === "disabled") throw httpError(DEACTIVATED_MESSAGE, 403);
@@ -591,14 +608,8 @@ async function createGoogleAccount(res, firebaseUser, firebaseUid, email) {
     return signedInResponse(res, user, credentials, "Signup successful");
 }
 
-exports.googleSignup = async (req, res) => {
-    const { firebaseUser, firebaseUid, email } = readFirebaseUser(req);
-
-    const { user: existingUser } = await findAccountByGoogle(firebaseUid, email);
-    if (existingUser) throw httpError("Account already registered. Please log in.", 409);
-
-    return createGoogleAccount(res, firebaseUser, firebaseUid, email);
-};
+// Sign up and log in with Google are the same: an existing account logs in, a new one is made
+exports.googleSignup = (req, res) => exports.googleLogin(req, res);
 
 exports.googleLogin = async (req, res) => {
     const { firebaseUser, firebaseUid, email } = readFirebaseUser(req);

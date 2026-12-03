@@ -74,16 +74,29 @@ describe("Authentication & Account: Register, Log In & Reset Password", () => {
         assert.equal(created.mock.callCount(), 0, "no account should be created");
     });
 
-    test("CASE-002 | Description: User registers with an email that already has an account. | Expected: Registration fails with duplicate account message.", async () => {
+    test("CASE-002 | Description: User registers with an email that already has an account. | Expected: No duplicate account is made; it continues as a log in and the login OTP is sent.", async () => {
         stubSettings();
-        stubAccount(fakeDocument({ verified: true, provider: "local" }));
+        const existing = stubAccount(await verifiedUser());
         const created = mock.method(User, "create", async (data) => fakeDocument(data));
 
-        const result = await callRoute(authRoutes, "POST", "/email/signup", { body: signupBody() });
+        const result = await callRoute(authRoutes, "POST", "/email/signup", { body: signupBody({ email: existing.email }) });
 
-        assert.equal(result.status, 409);
-        assert.match(result.body.message, /already registered/i);
+        assert.equal(result.status, 200);
+        assert.equal(result.body.requiresOtp, true);
+        assert.equal(result.body.accountCreated, undefined, "an existing account gets the log-in code, not a sign-up code");
         assert.equal(created.mock.callCount(), 0);
+    });
+
+    test("NEW | Description: User logs in again before confirming their email. | Expected: A fresh sign-up code is sent instead of an error.", async () => {
+        stubSettings();
+        const pending = stubAccount(await verifiedUser({ verified: false, emailOtp: "" }));
+
+        const result = await callRoute(authRoutes, "POST", "/email/login", { body: { login: pending.email, password: STRONG_PASSWORD } });
+
+        assert.equal(result.status, 200);
+        assert.equal(result.body.accountCreated, true);
+        assert.match(pending.emailOtp, /^\d{6}$/);
+        assert.equal(sentEmails.some((mail) => mail.name === "sendOtpEmail" && mail.args[1] === pending.emailOtp), true);
     });
 
     test("CASE-003 | Description: User enters a password that breaks the password rules. | Expected: Registration fails with password error message.", async () => {
