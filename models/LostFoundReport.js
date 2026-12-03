@@ -54,6 +54,13 @@ const claimSchema = new mongoose.Schema({
         default: null,
     },
 
+    // Optional "HH:mm" (24-hour, Philippine time) the finder found the pet
+    foundTime: {
+        type: String,
+        default: "",
+        match: [/^(|([01]\d|2[0-3]):[0-5]\d)$/, "Time found must be a valid time."],
+    },
+
     // When the person who decides first opened it; unseen pending claims show as "New"
     seenByReviewerAt: {
         type: Date,
@@ -184,9 +191,17 @@ const lostFoundReportSchema = new mongoose.Schema(
             default: null,
         },
 
+        // The day the pet was lost or found (the report's own submit time is createdAt)
         dateReported: {
             type: Date,
             default: Date.now,
+        },
+
+        // Optional "HH:mm" (24-hour, Philippine time) the pet was lost or found
+        timeLostOrFound: {
+            type: String,
+            default: "",
+            match: [/^(|([01]\d|2[0-3]):[0-5]\d)$/, "Time lost or found must be a valid time."],
         },
 
         photoUrl: {
