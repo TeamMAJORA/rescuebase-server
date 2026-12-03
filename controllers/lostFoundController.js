@@ -88,6 +88,30 @@ function readPastDate(value, label) {
     return date;
 }
 
+// new update ms ando 
+function readOptionalPastTime(value, dayValue, label) {
+    const time = String(value || "").trim();
+    if (!time) return "";
+
+    if (!/^([01]\d|2[0-3]):[0-5]\d$/.test(time)) {
+        const e = new Error(`Enter a valid ${label}.`);
+        e.statusCode = 400;
+        throw e;
+    }
+
+    const now = new Date();
+    const day = /^\d{4}-\d{2}-\d{2}$/.test(String(dayValue)) ? String(dayValue) : shelterDay(new Date(dayValue));
+    const timeNow = now.toLocaleTimeString("en-GB", { timeZone: SHELTER_TIME_ZONE, hour: "2-digit", minute: "2-digit", hour12: false });
+
+    if (day === shelterDay(now) && time > timeNow) {
+        const e = new Error(`The ${label} can't be later than now.`);
+        e.statusCode = 400;
+        throw e;
+    }
+
+    return time;
+}
+
 function getActorName(req) {
     return String(req.user?.name || req.user?.username || "User").trim();
 }
@@ -481,6 +505,11 @@ exports.createReport = async (req, res) => {
 
     const dateLabel = reportType === "lost" ? "date lost" : "date found";
     const dateReported = readPastDate(req.body.dateReported, dateLabel);
+    const timeLostOrFound = readOptionalPastTime(
+        req.body.timeLostOrFound,
+        req.body.dateReported,
+        reportType === "lost" ? "time lost" : "time found"
+    );
 
     const eventDateInput = req.body.eventDate || req.body.dateLost || req.body.dateFound;
     const eventDateValue = eventDateInput ? readPastDate(eventDateInput, dateLabel) : null;
@@ -496,6 +525,7 @@ exports.createReport = async (req, res) => {
         description,
         location,
         dateReported,
+        timeLostOrFound,
         photoUrl: String(req.body.photoUrl || "").trim(),
         colour,
         size,
@@ -865,6 +895,7 @@ exports.claimReport = async (req, res) => {
     const proofPhotoUrl = String(req.body.claimProofPhotoUrl || "").trim();
     const foundLocation = String(req.body.foundLocation || "").trim();
     let foundDate = null;
+    let foundTime = "";
 
     // The owner needs a photo, a place and a date to recognise their pet
     if (claimType === "found") {
@@ -875,6 +906,7 @@ exports.claimReport = async (req, res) => {
         }
 
         foundDate = readPastDate(req.body.foundDate, "date found");
+        foundTime = readOptionalPastTime(req.body.foundTime, req.body.foundDate, "time found");
 
         if (!proofPhotoUrl) {
             const error = new Error("Please add a photo of the pet you found so the owner can recognise it.");
@@ -898,6 +930,7 @@ exports.claimReport = async (req, res) => {
         proofPhotoUrl,
         foundLocation,
         foundDate,
+        foundTime,
         claimedAt: new Date(),
     };
 
