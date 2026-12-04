@@ -93,7 +93,15 @@ function accountJson(user, credentials) {
     return account;
 }
 
+// Where people go when their account needs a person to fix it
+const SUPPORT_EMAIL = "rescuebaseteam@gmail.com";
+const DEACTIVATED_MESSAGE = `This account has been deactivated. If you think this is a mistake, contact ${SUPPORT_EMAIL}.`;
+const CANT_SIGN_IN_MESSAGE = `This account can't sign in. Contact ${SUPPORT_EMAIL}.`;
+
 module.exports = {
+    SUPPORT_EMAIL,
+    DEACTIVATED_MESSAGE,
+    CANT_SIGN_IN_MESSAGE,
     USERNAME_PATTERN,
     USERNAME_RULE,
     normalizeUsername,

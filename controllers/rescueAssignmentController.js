@@ -657,7 +657,7 @@ exports.startAssignment = async (req, res) => {
     const volunteerId = req.user?.id;
 
     if (!mongoose.isValidObjectId(assignmentId)) {
-        const e = new Error("Inavlid rescue assignment ID.");
+        const e = new Error("Invalid rescue assignment ID.");
         e.statusCode = 400;
         throw e;
     }
