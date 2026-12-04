@@ -2,7 +2,8 @@
 const crypto = require("crypto");
 
 const COOKIE_NAME = "rb_trusted_device";
-const TRUST_DURATION = 30 * 24 * 60 * 60 * 1000;
+// 400 days max for trusted devices
+const TRUST_DURATION = 400 * 24 * 60 * 60 * 1000;
 const MAX_TRUSTED_DEVICES = 10;
 
 function hashToken(token) {
