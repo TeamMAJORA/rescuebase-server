@@ -243,7 +243,10 @@ exports.verifyOtp = async (req, res) => {
     credentials.emailOtpLockedUntil = null;
     await credentials.save();
 
-    return signedInResponse(res, user, credentials, "Email verified successfully.");
+    // The email code proves this browser too, so the next login skips the code
+    await registerTrustedDevice(credentials, req, res);
+
+    return signedInResponse(res, user, credentials, "Email verified successfully.", { trustedDevice: true });
 };
 
 exports.resendOtp = async (req, res) => {

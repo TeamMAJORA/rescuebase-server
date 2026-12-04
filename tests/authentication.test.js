@@ -138,6 +138,7 @@ describe("Authentication & Account: Register, Log In & Reset Password", () => {
             emailOtpExpires: new Date(Date.now() + 60000),
             emailOtpAttempts: 0,
             role: "adopter",
+            trustedDevices: [],
         });
         stubAccount(pending);
 
@@ -148,6 +149,7 @@ describe("Authentication & Account: Register, Log In & Reset Password", () => {
         assert.equal(verify.status, 200);
         assert.equal(pending.verified, true);
         assert.ok(verify.body.token, "a session token is issued so the app can open the dashboard");
+        assert.equal(pending.trustedDevices.length, 1, "the browser that entered the sign-up code is trusted, so the next login skips the code");
     });
 
     test("CASE-005 | Description: User enters a wrong or expired registration OTP. | Expected: Verification fails with error message.", async () => {
