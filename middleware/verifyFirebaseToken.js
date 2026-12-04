@@ -14,7 +14,7 @@ module.exports = async function verifyFirebaseToken(req, res, next) {
         if (!authHeader.startsWith("Bearer ")) {
             return res.status(401).json({
                 success: false,
-                message: "Inavlid authorization format.",
+                message: "Invalid authorization format.",
             })
         }
 
@@ -36,7 +36,7 @@ module.exports = async function verifyFirebaseToken(req, res, next) {
         console.error("Firebase token verification error:", error);
         return res.status(401).json({
             success: false,
-            message: "Invalid or expired Firebase authentcation token.",
+            message: "Your Google sign-in expired. Please sign in again.",
         });
     }
 };

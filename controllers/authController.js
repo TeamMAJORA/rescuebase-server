@@ -16,13 +16,14 @@ const {
     isUsernameTaken,
     generateUniqueUsername,
     accountJson,
+    DEACTIVATED_MESSAGE,
+    CANT_SIGN_IN_MESSAGE,
 } = require("../utils/userAccounts");
 
 const {
     sendOtpEmail, sendPasswordResetEmail
 } = require("../services/emailService");
 
-const DEACTIVATED_MESSAGE = "This account has been deactivated. Contact the shelter staff if you think this is a mistake.";
 const INVALID_LOGIN_MESSAGE = "Invalid username/email or password.";
 const RESET_SENT_MESSAGE = "If an account is associated with this email, password reset instructions have been sent.";
 
@@ -269,7 +270,7 @@ exports.resendOtp = async (req, res) => {
 
     return res.status(200).json({
         success: true,
-        message: "New OTP send to your email.",
+        message: "We sent a new code to your email.",
     });
 };
 
@@ -322,7 +323,9 @@ exports.emailLogin = async (req, res) => {
     // No account for this email yet: make one instead of failing (names are added later in Settings)
     if (!user && login.includes("@")) return createAccountFromLogin(res, login, password);
 
-    if (!user || !credentials) throw httpError(INVALID_LOGIN_MESSAGE, 401);
+    if (!user) throw httpError(INVALID_LOGIN_MESSAGE, 401);
+    // The account exists but its login data is missing: only a person can fix that
+    if (!credentials) throw httpError(CANT_SIGN_IN_MESSAGE, 409);
 
     if (credentials.provider === "google" && !credentials.password) {
         throw httpError("This email signs in with Google. Use Continue with Google.", 400);
@@ -621,7 +624,7 @@ exports.googleLogin = async (req, res) => {
 
     // First Google login makes the account (Google already proved the email)
     if (!user) return createGoogleAccount(res, firebaseUser, firebaseUid, email);
-    if (!credentials) throw httpError("This account can't sign in. Contact the shelter staff.", 409);
+    if (!credentials) throw httpError(CANT_SIGN_IN_MESSAGE, 409);
 
     if (user.status === "disabled") throw httpError(DEACTIVATED_MESSAGE, 403);
 

@@ -17,7 +17,7 @@ exports.createFeedback = async (req, res) => {
     const user = await User.findById(userId).select("_id name email");
 
     if (!user) {
-        const e = new Error("USer account was not found");
+        const e = new Error("User account was not found.");
         e.statusCode = 404;
         throw e;
     }

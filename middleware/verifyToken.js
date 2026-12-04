@@ -4,8 +4,7 @@ const { getGlobalSettings } = require("../utils/globalSettings");
 const User = require("../models/User");
 const UserCredentials = require("../models/UserCredentials");
 
-const DEACTIVATED_MESSAGE =
-    "This account has been deactivated. Contact the shelter staff if you think this is a mistake.";
+const { DEACTIVATED_MESSAGE } = require("../utils/userAccounts");
 
 module.exports = async function verifyToken(req, res, next) {
     try {
