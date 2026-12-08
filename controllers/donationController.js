@@ -441,8 +441,29 @@ exports.updateDonation = async (req, res) => {
         throw error;
     }
 
+    // The thank-you wall choice can change on its own, e.g. a walk-in donor agrees in person.
+    // It only shows on the home page once the donation is Received.
+    if (req.body.showNamePublicly !== undefined && allowedUpdates.status === undefined) {
+        if (typeof req.body.showNamePublicly !== "boolean") {
+            const error = new Error("showNamePublicly must be true or false.");
+            error.statusCode = 400;
+            throw error;
+        }
+
+        existingDonation.showNamePublicly = req.body.showNamePublicly;
+        await existingDonation.save();
+
+        return res.status(200).json({
+            success: true,
+            message: req.body.showNamePublicly
+                ? "This donor will be thanked on the home page."
+                : "This donor was removed from the thank-you wall.",
+            donation: existingDonation,
+        });
+    }
+
     if (allowedUpdates.status === undefined) {
-        const error = new Error("Only the donation status can be changed.");
+        const error = new Error("Only the donation status or the thank-you wall choice can be changed.");
         error.statusCode = 400;
         throw error;
     }
